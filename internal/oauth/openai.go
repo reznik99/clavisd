@@ -7,18 +7,24 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 // OpenAI is the login of a ChatGPT subscription, done the way Codex 0.169 does it.
 var OpenAI = Provider{
-	ClientID:       "app_EMoamEEZ73f0CkXaXp7hrann",
-	AuthorizeURL:   "https://auth.openai.com/oauth/authorize?id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs",
-	TokenURL:       "https://auth.openai.com/oauth/token",
-	RedirectURL:    "http://localhost:1455/auth/callback",
-	Scopes:         []string{"openid", "profile", "email", "offline_access", "api.connectors.read", "api.connectors.invoke"},
-	Hosts:          []string{"chatgpt.com", "api.openai.com"},
-	IsFormExchange: true,
-	Setup:          codexLoginFile,
+	Config: &oauth2.Config{
+		ClientID:    "app_EMoamEEZ73f0CkXaXp7hrann",
+		RedirectURL: "http://localhost:1455/auth/callback",
+		Scopes:      []string{"openid", "profile", "email", "offline_access", "api.connectors.read", "api.connectors.invoke"},
+		Endpoint: oauth2.Endpoint{
+			AuthURL:   "https://auth.openai.com/oauth/authorize?id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs",
+			TokenURL:  "https://auth.openai.com/oauth/token",
+			AuthStyle: oauth2.AuthStyleInParams,
+		},
+	},
+	Hosts: []string{"chatgpt.com", "api.openai.com"},
+	Setup: codexLoginFile,
 }
 
 // codexLoginFile returns the command that writes the login file of Codex. Codex reads the claims of its tokens from it.

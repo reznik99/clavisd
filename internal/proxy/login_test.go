@@ -21,62 +21,76 @@ import (
 )
 
 func TestExpiredLoginIsRefreshedOnce(t *testing.T) {
-	f := newFixture(t, prompt.AllowSession)
-	ctx := t.Context()
-
-	// The provider answers a refresh with a new access token, and keeps the refresh token as it is.
-	var refreshes atomic.Int64
-	var request map[string]string
-	provider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if refreshes.Add(1) == 1 {
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				t.Error(err)
+	for name, agent := range oauth.Providers {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, prompt.AllowSession)
+			ctx := t.Context()
+			var refreshes atomic.Int64
+			provider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := refreshes.Add(1)
+				if err := r.ParseForm(); err != nil {
+					t.Error(err)
+				}
+				wantRefresh := "refresh-1"
+				body := `{"access_token":"new-access","refresh_token":"refresh-2","id_token":"id-2","expires_in":3600}`
+				if n > 1 {
+					wantRefresh = "refresh-2"
+					body = `{"access_token":"new-access","expires_in":3600}`
+				}
+				if r.PostForm.Get("grant_type") != "refresh_token" || r.PostForm.Get("refresh_token") != wantRefresh || r.PostForm.Get("client_id") != agent.Config.ClientID {
+					t.Errorf("refresh form = %v", r.PostForm)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if _, err := io.WriteString(w, body); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(provider.Close)
+			agent.Config = &oauth2.Config{
+				ClientID: agent.Config.ClientID,
+				Endpoint: agent.Config.Endpoint,
 			}
-		}
-		if _, err := w.Write([]byte(`{"access_token":"new-access","expires_in":3600}`)); err != nil {
-			t.Error(err)
-		}
-	}))
-	t.Cleanup(provider.Close)
-	host := f.bound.Listener.Addr().String()
-	acme := oauth.Provider{ClientID: "client", TokenURL: provider.URL, Hosts: []string{host}}
-	f.proxy.Providers = map[string]oauth.Provider{"acme": acme}
+			agent.Config.Endpoint.TokenURL = provider.URL
+			agent.Hosts = []string{f.bound.Listener.Addr().String()}
+			f.proxy.Providers = map[string]oauth.Provider{name: agent}
+			login := oauth.Login{AccessToken: "old-access", RefreshToken: "refresh-1", IDToken: "id-1"}
 
-	expired, err := json.Marshal(oauth.Login{AccessToken: "old-access", RefreshToken: "refresh-1", ExpiresAt: time.Now().Add(time.Minute)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f.stub, err = f.proxy.Store.AddSecretOAuth(ctx, "acme", acme.Hosts, expired); err != nil {
-		t.Fatal(err)
-	}
-
-	var clients sync.WaitGroup
-	for range 5 {
-		clients.Go(func() {
-			if status := f.get(t, f.bound.URL, false); status != http.StatusOK {
-				t.Errorf("status = %d", status)
+			// First rotate both tokens, then omit them. Both results must survive in the database.
+			for round := range 2 {
+				login.ExpiresAt = time.Now().Add(time.Minute) // within the proxy's five-minute margin
+				encoded, err := json.Marshal(login)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if f.stub, err = f.proxy.Store.AddSecretOAuth(ctx, name, agent.Hosts, encoded); err != nil {
+					t.Fatal(err)
+				}
+				var clients sync.WaitGroup
+				for range 5 {
+					clients.Go(func() {
+						if status := f.get(t, f.bound.URL, false); status != http.StatusOK {
+							t.Errorf("status = %d", status)
+						}
+					})
+				}
+				clients.Wait()
+				if got := refreshes.Load(); got != int64(round+1) {
+					t.Fatalf("the provider got %d refresh requests, want %d", got, round+1)
+				}
+				received := f.bound.received()
+				if len(received) != 5*(round+1) || slices.ContainsFunc(received, func(bearer string) bool { return bearer != "Bearer new-access" }) {
+					t.Fatalf("upstream received %q", received)
+				}
+				sec, err := f.proxy.Store.GetSecretByName(ctx, name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				login, err = decryptLogin(sec, f.proxy.Store.Vault())
+				if err != nil || login.RefreshToken != "refresh-2" || login.IDToken != "id-2" || time.Until(login.ExpiresAt) < 50*time.Minute {
+					t.Fatalf("stored login = %+v, %v", login, err)
+				}
 			}
 		})
-	}
-	clients.Wait()
-
-	if got := refreshes.Load(); got != 1 {
-		t.Fatalf("the provider got %d refresh requests, want 1", got)
-	}
-	if request["grant_type"] != "refresh_token" || request["refresh_token"] != "refresh-1" || request["client_id"] != "client" {
-		t.Fatalf("refresh request = %v", request)
-	}
-	received := f.bound.received()
-	if len(received) != 5 || slices.ContainsFunc(received, func(bearer string) bool { return bearer != "Bearer new-access" }) {
-		t.Fatalf("upstream received %q", received)
-	}
-	sec, err := f.proxy.Store.GetSecretByName(ctx, "acme")
-	if err != nil {
-		t.Fatal(err)
-	}
-	login, err := decryptLogin(sec, f.proxy.Store.Vault())
-	if err != nil || login.RefreshToken != "refresh-1" || time.Until(login.ExpiresAt) < 50*time.Minute {
-		t.Fatalf("stored login has refresh token %q and expiry %v, %v", login.RefreshToken, login.ExpiresAt, err)
 	}
 }
 
@@ -161,10 +175,6 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 func TestOAuthExpiryAndIsolation(t *testing.T) {
 	for _, name := range []string{"anthropic", "openai", "mcp"} {
 		for _, scenario := range []string{"no-expiry", "no-expiry-refresh", "no-refresh-valid", "no-refresh-expired", "refresh-rejected", "refresh-redirect", "denied", "other-host"} {
-			// Redirect rejection belongs to the MCP transport, not the shared expiry rules.
-			if name != "mcp" && scenario == "refresh-redirect" {
-				continue
-			}
 			t.Run(name+"/"+scenario, func(t *testing.T) {
 				decision := prompt.AllowOnce
 				if scenario == "denied" {
@@ -186,7 +196,11 @@ func TestOAuthExpiryAndIsolation(t *testing.T) {
 					login.MCP = &oauth2.Config{ClientID: "client", Endpoint: oauth2.Endpoint{TokenURL: provider.URL, AuthStyle: oauth2.AuthStyleInParams}}
 				} else {
 					agent := oauth.Providers[name]
-					agent.TokenURL = provider.URL + "/token"
+					agent.Config = &oauth2.Config{
+						ClientID: agent.Config.ClientID,
+						Endpoint: agent.Config.Endpoint,
+					}
+					agent.Config.Endpoint.TokenURL = provider.URL + "/token"
 					f.proxy.Providers = map[string]oauth.Provider{name: agent}
 				}
 				switch scenario {
@@ -275,7 +289,15 @@ func TestTokenRefreshIsIntercepted(t *testing.T) {
 
 	// The bound server is the API of the provider and also its token URL.
 	host := f.bound.Listener.Addr().String()
-	acme := oauth.Provider{TokenURL: f.bound.URL + "/oauth/token", Hosts: []string{host}}
+	acme := oauth.Provider{
+		Config: &oauth2.Config{
+			Endpoint: oauth2.Endpoint{
+				TokenURL:  f.bound.URL + "/oauth/token",
+				AuthStyle: oauth2.AuthStyleInParams,
+			},
+		},
+		Hosts: []string{host},
+	}
 	f.proxy.Providers = map[string]oauth.Provider{"acme": acme}
 	encode := base64.RawURLEncoding.EncodeToString
 	accessClaims := encode([]byte(`{"alg":"RS256"}`)) + "." + encode([]byte(`{"sub":"user"}`))
@@ -294,7 +316,7 @@ func TestTokenRefreshIsIntercepted(t *testing.T) {
 
 	// The tool refreshes with the stub, which is all it holds.
 	body := strings.NewReader(`{"grant_type":"refresh_token","refresh_token":"` + stub + `"}`)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, acme.TokenURL, body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, acme.Config.Endpoint.TokenURL, body)
 	if err != nil {
 		t.Fatal(err)
 	}

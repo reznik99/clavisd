@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 // anthropicScopes is what Claude Code asks for, the login file repeats them.
@@ -25,13 +27,18 @@ var plans = map[string]string{"claude_max": "max", "claude_pro": "pro", "claude_
 
 // Anthropic is the login of a Claude subscription, done the way Claude Code 2.1.329 does it.
 var Anthropic = Provider{
-	ClientID:     "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-	AuthorizeURL: "https://claude.com/cai/oauth/authorize?code=true",
-	TokenURL:     "https://platform.claude.com/v1/oauth/token",
-	RedirectURL:  "http://localhost:8178/callback",
-	Scopes:       anthropicScopes,
-	Hosts:        []string{"api.anthropic.com", "mcp-proxy.anthropic.com"},
-	Setup:        claudeCredentialsFile,
+	Config: &oauth2.Config{
+		ClientID:    "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+		RedirectURL: "http://localhost:8178/callback",
+		Scopes:      anthropicScopes,
+		Endpoint: oauth2.Endpoint{
+			AuthURL:   "https://claude.com/cai/oauth/authorize?code=true",
+			TokenURL:  "https://platform.claude.com/v1/oauth/token",
+			AuthStyle: oauth2.AuthStyleInParams,
+		},
+	},
+	Hosts: []string{"api.anthropic.com", "mcp-proxy.anthropic.com"},
+	Setup: claudeCredentialsFile,
 }
 
 // claudeCredentialsFile returns the command that writes the login file of Claude Code. A file keeps the

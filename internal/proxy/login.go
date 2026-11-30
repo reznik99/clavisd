@@ -30,7 +30,7 @@ func (p *Proxy) interceptTokenRefresh(req *http.Request) ([]byte, error) {
 	}
 	tokenURL := "https://" + store.HostOf(req.URL) + req.URL.Path
 	for name, provider := range p.Providers {
-		if provider.TokenURL != tokenURL {
+		if provider.Config.Endpoint.TokenURL != tokenURL {
 			continue
 		}
 		body, err := io.ReadAll(req.Body)

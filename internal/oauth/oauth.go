@@ -1,52 +1,71 @@
-// Package oauth logs in to a provider and keeps that login fresh. A client never holds a real token.
+// Package oauth supplies credentials for the proxy and stubs for agents.
 package oauth
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
 	"golang.org/x/oauth2"
 )
 
-// Providers maps the name on the command line to its provider. Each provider has its own file.
+// Providers lists built-in agent logins; MCP logins use discovery.
 var Providers = map[string]Provider{"anthropic": Anthropic, "openai": OpenAI}
 
-// Provider is one OAuth service that Clavis can log in to.
+// Provider describes how Clavis logs in on an agent's behalf.
 type Provider struct {
-	ClientID       string   // public client ID of the tool that the login is for
-	AuthorizeURL   string   // page where the user approves the login
-	TokenURL       string   // trades a code or a refresh token for tokens
-	RedirectURL    string   // page that the browser lands on after the approval
-	Scopes         []string // what the login may do
-	Hosts          []string // API hosts that receive the access token
-	IsFormExchange bool     // the code exchange is a form; a refresh is always JSON
+	Config *oauth2.Config
+	Hosts  []string // API hosts that receive the access token
 
-	// Setup returns the commands that give the stub to the tool. The client reaches the provider with the real login.
+	// Setup returns commands that configure the agent with stub credentials.
 	Setup func(ctx context.Context, client *http.Client, stub string, login Login) (string, error)
 }
 
-// Login is what a provider returns. Clavis stores it sealed, as the value of one secret.
-type Login struct {
-	AccessToken  string         `json:"access_token"`       // what the proxy puts in place of the stub
-	RefreshToken string         `json:"refresh_token"`      // gets the next access token
-	IDToken      string         `json:"id_token,omitempty"` // who logged in; only some providers send it
-	ExpiresAt    time.Time      `json:"expires_at"`         // when the access token stops working
-	MCP          *oauth2.Config `json:"mcp,omitempty"`      // SDK refresh settings, sealed with the tokens
+// ExchangeCode obtains credentials after browser approval; the caller encrypts and stores them.
+func (p Provider) ExchangeCode(ctx context.Context, client *http.Client, code, state, verifier string) (Login, error) {
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, tokenHTTPClient(client))
+	token, err := p.Config.Exchange(ctx, code, oauth2.VerifierOption(verifier), oauth2.SetAuthURLParam("state", state))
+	if err != nil {
+		return Login{}, fmt.Errorf("exchange code: %w", tokenError(err))
+	}
+	return loginFromToken(token)
 }
 
-// StubTokens returns the login with the stub in place of every real token. A JWT keeps its claims, so a client can read them.
+// Refresh renews credentials; the caller must save any rotated refresh token.
+func (p Provider) Refresh(ctx context.Context, client *http.Client, login Login) (Login, error) {
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, tokenHTTPClient(client))
+	// Omit the access token to force refresh at the proxy's expiry margin.
+	token, err := p.Config.TokenSource(ctx, &oauth2.Token{RefreshToken: login.RefreshToken}).Token()
+	if err != nil {
+		return Login{}, fmt.Errorf("refresh token: %w", tokenError(err))
+	}
+	next, err := loginFromToken(token)
+	if err != nil {
+		return Login{}, fmt.Errorf("read refreshed token: %w", err)
+	}
+	// oauth2 preserves an omitted refresh token; keep the ID token too.
+	if next.IDToken == "" {
+		next.IDToken = login.IDToken
+	}
+	return next, nil
+}
+
+// Login is Clavis's credential record, stored as encrypted JSON in the database.
+type Login struct {
+	AccessToken  string         `json:"access_token"`       // replaces the stub in upstream requests
+	RefreshToken string         `json:"refresh_token"`      // renews access without browser login
+	IDToken      string         `json:"id_token,omitempty"` // account metadata for agent setup
+	ExpiresAt    time.Time      `json:"expires_at"`         // determines when the proxy refreshes
+	MCP          *oauth2.Config `json:"mcp,omitempty"`      // saved MCP refresh settings; nil for agent logins
+}
+
+// StubTokens lets agents read account metadata without receiving usable provider tokens.
 func (l Login) StubTokens(stub string) Login {
-	// A token that is not a JWT is secret as a whole, so the stub replaces all of it.
 	stubbed := Login{AccessToken: stub, RefreshToken: stub, ExpiresAt: l.ExpiresAt}
 	if readable, isJWT := trimSignature(l.AccessToken); isJWT {
 		stubbed.AccessToken = readable + "." + stub
@@ -57,125 +76,20 @@ func (l Login) StubTokens(stub string) Login {
 	return stubbed
 }
 
-// trimSignature returns the header and claims of a JWT, without its signature. It reports false for any other token.
-func trimSignature(token string) (string, bool) {
-	var claims map[string]any
-	if err := parseJWT(token, &claims); err != nil {
-		return "", false // the claims do not parse, so this is not a JWT
+// loginFromToken prepares the database record, requiring an expiry for proxy refresh.
+func loginFromToken(token *oauth2.Token) (Login, error) {
+	idToken, _ := token.Extra("id_token").(string)
+	login := Login{
+		AccessToken:  token.AccessToken,
+		RefreshToken: token.RefreshToken,
+		IDToken:      idToken,
+		ExpiresAt:    token.Expiry,
 	}
-	parts := strings.Split(token, ".")
-	return parts[0] + "." + parts[1], true
-}
-
-// LoginURL returns the page that the user opens to approve the login. Only the hash of verifier leaves the host.
-func (p Provider) LoginURL(state, verifier string) (string, error) {
-	u, err := url.Parse(p.AuthorizeURL)
-	if err != nil {
-		return "", fmt.Errorf("parse authorize URL: %w", err)
-	}
-	challenge := sha256.Sum256([]byte(verifier))
-	query := u.Query()
-	query.Set("client_id", p.ClientID)
-	query.Set("response_type", "code")
-	query.Set("redirect_uri", p.RedirectURL)
-	query.Set("scope", strings.Join(p.Scopes, " "))
-	query.Set("code_challenge", base64.RawURLEncoding.EncodeToString(challenge[:]))
-	query.Set("code_challenge_method", "S256")
-	query.Set("state", state)
-	u.RawQuery = query.Encode()
-	return u.String(), nil
-}
-
-// ExchangeCode trades the code from the login page for a login.
-func (p Provider) ExchangeCode(ctx context.Context, client *http.Client, code, state, verifier string) (Login, error) {
-	login, err := p.requestTokens(ctx, client, p.IsFormExchange, map[string]string{
-		"grant_type":    "authorization_code",
-		"code":          code,
-		"state":         state,
-		"code_verifier": verifier,
-		"redirect_uri":  p.RedirectURL,
-		"client_id":     p.ClientID,
-	})
-	if err != nil {
-		return Login{}, fmt.Errorf("exchange code: %w", err)
-	}
-	return login, nil
-}
-
-// Refresh gets a new access token for a login. The provider may replace the refresh token too.
-func (p Provider) Refresh(ctx context.Context, client *http.Client, login Login) (Login, error) {
-	next, err := p.requestTokens(ctx, client, false, map[string]string{
-		"grant_type":    "refresh_token",
-		"refresh_token": login.RefreshToken,
-		"scope":         strings.Join(p.Scopes, " "),
-		"client_id":     p.ClientID,
-	})
-	if err != nil {
-		return Login{}, fmt.Errorf("refresh token: %w", err)
-	}
-	// A provider sends only the tokens that it replaced.
-	if next.RefreshToken == "" {
-		next.RefreshToken = login.RefreshToken
-	}
-	if next.IDToken == "" {
-		next.IDToken = login.IDToken
-	}
-	return next, nil
-}
-
-// requestTokens posts fields to the token URL, as a form or as JSON, and reads a login from the answer.
-func (p Provider) requestTokens(ctx context.Context, client *http.Client, isForm bool, fields map[string]string) (_ Login, err error) {
-	contentType := "application/json"
-	body, err := json.Marshal(fields)
-	if err != nil {
-		return Login{}, fmt.Errorf("encode token request: %w", err)
-	}
-	if isForm {
-		form := url.Values{}
-		for name, value := range fields {
-			form.Set(name, value)
-		}
-		contentType = "application/x-www-form-urlencoded"
-		body = []byte(form.Encode())
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.TokenURL, bytes.NewReader(body))
-	if err != nil {
-		return Login{}, fmt.Errorf("build token request: %w", err)
-	}
-	req.Header.Set("Content-Type", contentType)
-	resp, err := client.Do(req)
-	if err != nil {
-		return Login{}, fmt.Errorf("send token request: %w", err)
-	}
-	defer func() { err = errors.Join(err, resp.Body.Close()) }()
-	answer, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return Login{}, fmt.Errorf("read token answer: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		// An error answer holds no token, so it is safe to show.
-		return Login{}, fmt.Errorf("token URL answered %s: %.300s", resp.Status, answer)
-	}
-	var tokens struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		IDToken      string `json:"id_token"`
-		ExpiresIn    int    `json:"expires_in"`
-	}
-	if err := json.Unmarshal(answer, &tokens); err != nil {
-		return Login{}, fmt.Errorf("parse token answer: %w", err)
-	}
-	if tokens.AccessToken == "" {
-		return Login{}, errors.New("token answer has no access token")
-	}
-	login := Login{AccessToken: tokens.AccessToken, RefreshToken: tokens.RefreshToken, IDToken: tokens.IDToken}
-	login.ExpiresAt = time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second)
-	if tokens.ExpiresIn <= 0 {
-		// Without expires_in, the access token must be a JWT that states its own expiry.
+	if login.ExpiresAt.IsZero() {
 		var claims struct {
 			Expiry int64 `json:"exp"`
 		}
-		if err := parseJWT(tokens.AccessToken, &claims); err != nil {
+		if err := parseJWT(token.AccessToken, &claims); err != nil {
 			return Login{}, fmt.Errorf("find expiry of access token: %w", err)
 		}
 		if claims.Expiry == 0 {
@@ -186,7 +100,32 @@ func (p Provider) requestTokens(ctx context.Context, client *http.Client, isForm
 	return login, nil
 }
 
-// parseJWT reads the claims of a JWT into claims. It does not check the signature: the provider sent the token.
+// tokenHTTPClient blocks redirects that could forward credentials to another server.
+func tokenHTTPClient(client *http.Client) *http.Client {
+	copy := *client
+	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &copy
+}
+
+// tokenError hides OAuth error bodies that could expose credentials in logs.
+func tokenError(err error) error {
+	if response, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
+		return fmt.Errorf("token request failed (%s); run login again if authorization expired", response.Response.Status)
+	}
+	return err
+}
+
+// trimSignature keeps readable JWT claims for stub credentials.
+func trimSignature(token string) (string, bool) {
+	var claims map[string]any
+	if err := parseJWT(token, &claims); err != nil {
+		return "", false
+	}
+	parts := strings.Split(token, ".")
+	return parts[0] + "." + parts[1], true
+}
+
+// parseJWT reads account and expiry metadata, it does not authenticate tokens.
 func parseJWT(token string, claims any) error {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {

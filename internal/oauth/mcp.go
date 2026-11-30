@@ -18,7 +18,7 @@ const MCPRedirectURL = "http://localhost:8178/callback"
 // The caller supplies browser input through readCallback and stores the returned credentials.
 func AuthorizeMCP(ctx context.Context, client *http.Client, address, scope string, readCallback auth.AuthorizationCodeFetcher) (Login, error) {
 	var login Login
-	client = mcpHTTPClient(client)
+	client = tokenHTTPClient(client)
 	handler, err := auth.NewAuthorizationCodeHandler(&auth.AuthorizationCodeHandlerConfig{
 		Client:                   client,
 		RedirectURL:              MCPRedirectURL,
@@ -67,7 +67,7 @@ func AuthorizeMCP(ctx context.Context, client *http.Client, address, scope strin
 	}
 	resp.Body = http.NoBody
 	if err := handler.Authorize(ctx, req, resp); err != nil {
-		return Login{}, mcpError(err)
+		return Login{}, tokenError(err)
 	}
 	if login.MCP == nil {
 		return Login{}, errors.New("MCP server did not start OAuth authorization")
@@ -77,27 +77,12 @@ func AuthorizeMCP(ctx context.Context, client *http.Client, address, scope strin
 
 // RefreshMCP uses the same OAuth library as the SDK. The caller saves rotated tokens.
 func (l Login) RefreshMCP(ctx context.Context, client *http.Client) (Login, error) {
-	ctx = context.WithValue(ctx, oauth2.HTTPClient, mcpHTTPClient(client))
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, tokenHTTPClient(client))
 	// No access token forces a refresh when the proxy's expiry margin is reached.
 	next, err := l.MCP.TokenSource(ctx, &oauth2.Token{RefreshToken: l.RefreshToken}).Token()
 	if err != nil {
-		return Login{}, mcpError(err)
+		return Login{}, tokenError(err)
 	}
 	l.AccessToken, l.RefreshToken, l.ExpiresAt = next.AccessToken, next.RefreshToken, next.Expiry
 	return l, nil
-}
-
-// Do not forward OAuth credentials to a redirect destination.
-func mcpHTTPClient(client *http.Client) *http.Client {
-	copy := *client
-	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &copy
-}
-
-// Token endpoint errors can echo credentials. Keep their bodies out of logs and CLI output.
-func mcpError(err error) error {
-	if tokenError, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
-		return fmt.Errorf("MCP token request failed (%s); run login again if authorization expired", tokenError.Response.Status)
-	}
-	return err
 }

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +23,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
+	"golang.org/x/oauth2"
 	"golang.org/x/term"
 
 	"github.com/reznik99/clavisd/internal/crypto"
@@ -265,17 +265,10 @@ func (a App) Login(ctx context.Context, name string) error {
 	if err := a.unlock(ctx); err != nil {
 		return fmt.Errorf("unlock database: %w", err)
 	}
-	random, err := crypto.RandomBytes(64)
-	if err != nil {
-		return fmt.Errorf("generate login secrets: %w", err)
-	}
-	state := base64.RawURLEncoding.EncodeToString(random[:32])
-	verifier := base64.RawURLEncoding.EncodeToString(random[32:])
-	loginURL, err := provider.LoginURL(state, verifier)
-	if err != nil {
-		return fmt.Errorf("build login URL: %w", err)
-	}
-	callback, err := a.readLoginCallback(ctx, loginURL, provider.RedirectURL)
+	state := rand.Text()
+	verifier := oauth2.GenerateVerifier()
+	loginURL := provider.Config.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
+	callback, err := a.readLoginCallback(ctx, loginURL, provider.Config.RedirectURL)
 	if err != nil {
 		return err
 	}

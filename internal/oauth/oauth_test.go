@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"golang.org/x/oauth2"
 )
 
 // testJWT returns a JWT with the given claims and signature.
@@ -24,13 +26,21 @@ func TestFormExchangeReadsExpiryFromTheToken(t *testing.T) {
 			t.Error(err)
 		}
 		form = r.Header.Get("Content-Type") + " " + r.PostForm.Get("grant_type") + " " + r.PostForm.Get("code_verifier")
+		w.Header().Set("Content-Type", "application/json")
 		if _, err := w.Write([]byte(`{"access_token":"` + testJWT(`{"exp":4102444800}`, "sig") + `","refresh_token":"refresh"}`)); err != nil {
 			t.Error(err)
 		}
 	}))
 	t.Cleanup(server.Close)
 
-	provider := Provider{TokenURL: server.URL, IsFormExchange: true}
+	provider := Provider{
+		Config: &oauth2.Config{
+			Endpoint: oauth2.Endpoint{
+				TokenURL:  server.URL,
+				AuthStyle: oauth2.AuthStyleInParams,
+			},
+		},
+	}
 	login, err := provider.ExchangeCode(t.Context(), server.Client(), "code", "state", "verifier")
 	if err != nil {
 		t.Fatal(err)
@@ -40,6 +50,41 @@ func TestFormExchangeReadsExpiryFromTheToken(t *testing.T) {
 	}
 	if login.ExpiresAt.Unix() != 4102444800 || login.RefreshToken != "refresh" {
 		t.Fatalf("login = %+v", login)
+	}
+}
+
+func TestAgentTokenErrors(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"provider rejection", http.StatusBadRequest, `{"error":"invalid_grant","error_description":"real-secret"}`, "400 Bad Request"},
+		{"missing expiry", http.StatusOK, `{"access_token":"` + testJWT(`{}`, "sig") + `"}`, "token answer has no expiry"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(test.status)
+				if _, err := io.WriteString(w, test.body); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(server.Close)
+			provider := Provider{
+				Config: &oauth2.Config{
+					Endpoint: oauth2.Endpoint{
+						TokenURL:  server.URL,
+						AuthStyle: oauth2.AuthStyleInParams,
+					},
+				},
+			}
+			_, err := provider.ExchangeCode(t.Context(), server.Client(), "code", "state", "verifier")
+			if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "real-secret") {
+				t.Fatalf("token error = %v", err)
+			}
+		})
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"golang.org/x/oauth2"
 
 	"github.com/reznik99/clavisd/internal/oauth"
 	"github.com/reznik99/clavisd/internal/store"
@@ -83,19 +84,29 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 	printedLoginURL := captureLoginURL(t, &diagnostics)
 
 	// The provider records the token request and answers with real tokens.
-	var request map[string]string
+	var request url.Values
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		if err := r.ParseForm(); err != nil {
 			t.Error(err)
 		}
+		request = r.PostForm
+		w.Header().Set("Content-Type", "application/json")
 		if _, err := w.Write([]byte(`{"access_token":"real-access","refresh_token":"real-refresh","expires_in":3600}`)); err != nil {
 			t.Error(err)
 		}
 	}))
 	t.Cleanup(provider.Close)
 	acme := oauth.Provider{
-		ClientID: "client", AuthorizeURL: "https://auth.acme.test/authorize?code=true", TokenURL: provider.URL,
-		RedirectURL: "https://auth.acme.test/callback", Scopes: []string{"read", "write"},
+		Config: &oauth2.Config{
+			ClientID:    "client",
+			RedirectURL: "https://auth.acme.test/callback",
+			Scopes:      []string{"read", "write"},
+			Endpoint: oauth2.Endpoint{
+				AuthURL:   "https://auth.acme.test/authorize?code=true",
+				TokenURL:  provider.URL,
+				AuthStyle: oauth2.AuthStyleInParams,
+			},
+		},
 		Hosts: []string{"api.acme.test"},
 		Setup: func(_ context.Context, _ *http.Client, stub string, _ oauth.Login) (string, error) {
 			return "export ACME_TOKEN=" + stub, nil
@@ -141,8 +152,8 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The provider checks that the verifier matches the challenge from the login page.
-	challenge := sha256.Sum256([]byte(request["code_verifier"]))
-	if request["code"] != "the-code" || loginURL.Query().Get("code_challenge") != base64.RawURLEncoding.EncodeToString(challenge[:]) {
+	challenge := sha256.Sum256([]byte(request.Get("code_verifier")))
+	if request.Get("code") != "the-code" || loginURL.Query().Get("code_challenge") != base64.RawURLEncoding.EncodeToString(challenge[:]) {
 		t.Fatalf("token request = %v for login URL %s", request, loginURL)
 	}
 	if loginURL.Query().Get("code") != "true" || loginURL.Query().Get("scope") != "read write" {
@@ -403,19 +414,13 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 				var authorization *url.URL
 				idToken := "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"test-account"}}`)) + ".real-signature"
 				provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					fields := map[string]string{}
-					if configured.IsFormExchange {
-						if err := r.ParseForm(); err != nil {
-							t.Error(err)
-						}
-						for key := range r.PostForm {
-							fields[key] = r.PostForm.Get(key)
-						}
-					} else if err := json.NewDecoder(r.Body).Decode(&fields); err != nil {
+					if err := r.ParseForm(); err != nil {
 						t.Error(err)
 					}
-					challenge := sha256.Sum256([]byte(fields["code_verifier"]))
-					if fields["code"] != "browser-code" || fields["redirect_uri"] != authorization.Query().Get("redirect_uri") ||
+					fields := r.PostForm
+					challenge := sha256.Sum256([]byte(fields.Get("code_verifier")))
+					if fields.Get("code") != "browser-code" || fields.Get("redirect_uri") != authorization.Query().Get("redirect_uri") ||
+						fields.Get("client_id") != configured.Config.ClientID || fields.Get("state") != authorization.Query().Get("state") ||
 						base64.RawURLEncoding.EncodeToString(challenge[:]) != authorization.Query().Get("code_challenge") {
 						t.Error("the code exchange did not match the browser authorization")
 					}
@@ -426,8 +431,13 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 				}))
 				t.Cleanup(provider.Close)
 				agent := configured
-				agent.TokenURL = provider.URL
-				agent.RedirectURL = unusedCallbackURL(t) + "/callback"
+				agent.Config = &oauth2.Config{
+					ClientID:    configured.Config.ClientID,
+					RedirectURL: unusedCallbackURL(t) + "/callback",
+					Scopes:      configured.Config.Scopes,
+					Endpoint:    configured.Config.Endpoint,
+				}
+				agent.Config.Endpoint.TokenURL = provider.URL
 				// Exercise each provider's setup without contacting Anthropic's profile service.
 				agent.Setup = func(ctx context.Context, _ *http.Client, stub string, login oauth.Login) (string, error) {
 					client := &http.Client{Transport: mcpTransport(func(*http.Request) (*http.Response, error) {
@@ -441,7 +451,7 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					wantRedirect := agent.RedirectURL
+					wantRedirect := agent.Config.RedirectURL
 					if authorization.Query().Get("redirect_uri") != wantRedirect {
 						t.Fatal("wrong redirect for login mode")
 					}
@@ -471,7 +481,7 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 							return nil, ctx.Err()
 						}
 						callback := callbackFor(printedLoginURL())
-						if status, _ := visitCallback(t, http.MethodGet, agent.RedirectURL+"?code=probe&state=wrong", ""); status != http.StatusBadRequest {
+						if status, _ := visitCallback(t, http.MethodGet, agent.Config.RedirectURL+"?code=probe&state=wrong", ""); status != http.StatusBadRequest {
 							t.Fatal("callback listener unavailable during paste input")
 						}
 						if mode == "code" {
@@ -504,10 +514,10 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 					t.Fatalf("login did not store credentials and print only stubs: %v", err)
 				}
 				value, err := sec.Decrypt(st.Vault())
-				if err != nil || !bytes.Contains(value, []byte("real-access")) {
+				if err != nil || !bytes.Contains(value, []byte("real-access")) || !bytes.Contains(value, []byte(idToken)) {
 					t.Fatalf("stored login = %s, %v", value, err)
 				}
-				assertCallbackClosed(t, agent.RedirectURL)
+				assertCallbackClosed(t, agent.Config.RedirectURL)
 			})
 		}
 	}
