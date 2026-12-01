@@ -265,7 +265,7 @@ func (a App) Login(ctx context.Context, name string) error {
 	if err := a.unlock(ctx); err != nil {
 		return fmt.Errorf("unlock database: %w", err)
 	}
-	state := rand.Text()
+	state := oauth2.GenerateVerifier() // 32 random bytes in unpadded base64url, as Claude Code uses for state.
 	verifier := oauth2.GenerateVerifier()
 	loginURL := provider.Config.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
 	callback, err := a.readLoginCallback(ctx, loginURL, provider.Config.RedirectURL)

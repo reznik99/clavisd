@@ -159,6 +159,9 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 	if loginURL.Query().Get("code") != "true" || loginURL.Query().Get("scope") != "read write" {
 		t.Fatalf("login URL = %s", loginURL)
 	}
+	if state, err := base64.RawURLEncoding.DecodeString(loginURL.Query().Get("state")); err != nil || len(state) != 32 {
+		t.Fatal("OAuth state must encode 32 random bytes as unpadded base64url")
+	}
 	if !strings.Contains(out.String(), "export ACME_TOKEN=clavis_stub_acme_") || strings.Contains(out.String(), "real-") {
 		t.Fatalf("printed %q", out.String())
 	}
