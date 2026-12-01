@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -134,7 +135,7 @@ func GenerateCA() (certPEM, keyPEM []byte, err error) {
 type CA struct {
 	keyPair tls.Certificate
 	mu      sync.Mutex
-	hosts   map[string]*tls.Certificate
+	hosts   *lru.Cache[string, *tls.Certificate]
 }
 
 func ParseCA(certPEM, keyPEM []byte) (*CA, error) {
@@ -142,7 +143,11 @@ func ParseCA(certPEM, keyPEM []byte) (*CA, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load CA: %w", err)
 	}
-	return &CA{keyPair: pair, hosts: make(map[string]*tls.Certificate)}, nil
+	hosts, err := lru.New[string, *tls.Certificate](1024)
+	if err != nil {
+		return nil, fmt.Errorf("create certificate cache: %w", err)
+	}
+	return &CA{keyPair: pair, hosts: hosts}, nil
 }
 
 // IssueCertificate returns a cached host certificate or signs a new one when it nears expiry.
@@ -152,7 +157,7 @@ func IssueCertificate(ca *CA, host string) (*tls.Certificate, error) {
 	}
 	ca.mu.Lock()
 	defer ca.mu.Unlock()
-	if cert := ca.hosts[host]; cert != nil && !cert.Leaf.NotAfter.Before(time.Now().Add(time.Hour)) {
+	if cert, ok := ca.hosts.Get(host); ok && !cert.Leaf.NotAfter.Before(time.Now().Add(time.Hour)) {
 		return cert, nil
 	}
 	issuer, err := x509.ParseCertificate(ca.keyPair.Certificate[0])
@@ -188,6 +193,6 @@ func IssueCertificate(ca *CA, host string) (*tls.Certificate, error) {
 		return nil, fmt.Errorf("parse certificate: %w", err)
 	}
 	cert := &tls.Certificate{Certificate: [][]byte{der, ca.keyPair.Certificate[0]}, PrivateKey: key, Leaf: leaf}
-	ca.hosts[host] = cert
+	ca.hosts.Add(host, cert)
 	return cert, nil
 }
