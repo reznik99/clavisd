@@ -82,15 +82,14 @@ On the host:
 
 ```sh
 clavisd init                                   # passphrase or FIDO2 security key
-clavisd login --name anthropic                 # or: clavisd secret import --name github --hosts api.github.com
-clavisd serve --listen 0.0.0.0:8177
+clavisd serve --listen 127.0.0.1:8177          # Default host:port
 clavisd ca show > clavis-ca.pem
 ```
 
 In the VM, trust `clavis-ca.pem` and point the proxy at the host:
 
 ```sh
-export HTTPS_PROXY=http://host.containers.internal:8177
+export HTTPS_PROXY=http://host.containers.internal:8177    # Lima: host.lima.internal
 export GH_TOKEN=clavis_stub_github_…           # the stub that import printed
 ```
 
