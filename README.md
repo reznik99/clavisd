@@ -191,7 +191,13 @@ curl -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user
 ```
 
 The host asks before the real token goes out:
+
 ![Linux approval dialog asking whether to use the github-token secret for GET /user on api.github.com.](res/linux-prompt.png)
+
+![MacOS approval dialog asking whether to use the anthropic secret for GET /api/artefacts/mcp on api.anthropic.com.](res/macos-prompt.png)
+
+![MacOS passphrase prompt for clavisd vault unlock.](res/macos-passphrase.png)
+
 Every answer, and every grant reused later, lands in the audit log:
 
 ```
