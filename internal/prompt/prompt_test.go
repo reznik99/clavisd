@@ -2,6 +2,7 @@ package prompt
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,30 +20,40 @@ func TestEnvironment(t *testing.T) {
 	}
 }
 
-func TestTouchClosesWithTheKeyOrCancelsIt(t *testing.T) {
-	for _, userCloses := range []bool{false, true} {
-		name, script := "key finishes", "#!/bin/sh\nexec sleep 30\n"
-		if userCloses {
-			name, script = "user closes prompt", "#!/bin/sh\nexit 1\n"
-		}
-		t.Run(name, func(t *testing.T) {
+func TestKeyPromptClosesWithTheKeyOrCancelsIt(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		script string
+		cause  error
+	}{
+		{"key finishes", "exec sleep 30", nil},
+		{"cancel", "exit 1", context.Canceled},
+		{"timeout", "exit 5", context.Canceled},
+		{"passphrase macOS", "echo 'Use passphrase'", ErrUsePassphrase},
+		{"passphrase Linux", "echo 'Use passphrase'; exit 1", ErrUsePassphrase},
+		{"failed dialog", "echo 'Use passphrase'; exit 5", context.Canceled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			for _, tool := range []string{"zenity", "osascript"} {
-				if err := os.WriteFile(filepath.Join(dir, tool), []byte(script), 0o700); err != nil {
+				if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\n"+tt.script+"\n"), 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			dismiss, err := Touch(ctx, "Touch the test key", cancel)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			dismiss, err := Key(ctx, "Insert the test key", true, cancel)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer dismiss()
-			if userCloses {
+			if tt.cause != nil {
 				select {
 				case <-ctx.Done():
+					if !errors.Is(context.Cause(ctx), tt.cause) {
+						t.Fatalf("cause = %v, want %v", context.Cause(ctx), tt.cause)
+					}
 				case <-time.After(5 * time.Second):
 					t.Fatal("closing the prompt did not cancel the key operation")
 				}

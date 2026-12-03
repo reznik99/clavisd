@@ -2,14 +2,14 @@
 
 [![CI](https://github.com/reznik99/clavisd/actions/workflows/ci.yml/badge.svg)](https://github.com/reznik99/clavisd/actions/workflows/ci.yml)
 
-Credential-injecting HTTPS proxy. Your secrets never enter the sandbox.
+An HTTPS proxy that injects credentials. Your secrets never enter the sandbox.
 
 Run coding agents, `gh`, or any script that talks to an API, in a sandbox
 without giving it a single real API key or login. Each tool holds a
 stub. Clavis sits on the host as an HTTPS proxy, spots the stub
 on its way out, asks you, and puts the real secret in the request.
 
-There is nothing in the sandbox to exfiltrate. A supply-chain worm like
+There is nothing in the sandbox to exfiltrate. A supply chain worm like
 Shai-Hulud, which harvested npm, GitHub and cloud credentials from developer
 machines, finds stubs that work only through the proxy and only for the
 hosts you bound them to.
@@ -47,9 +47,9 @@ flowchart LR
     api -. "✗ 401 Unauthorized" .-> tool
 ```
 
-- **Interception.** clavisd is a man-in-the-middle proxy with its own CA. The
+- **Interception.** clavisd is a TLS interception proxy with its own CA. The
   VM trusts that CA and sets `HTTPS_PROXY`. Every TLS connection is opened,
-  inspected and re-encrypted upstream.
+  inspected and encrypted again upstream.
 - **Stubs.** A stub is found in any header, inside Basic credentials and in the
   query string. It is replaced only when the request is HTTPS and goes to a
   host the secret is bound to. Anywhere else the stub goes out as is.
@@ -69,7 +69,7 @@ flowchart LR
 - Remote MCP servers with automatic OAuth registration, through Claude Code,
   Codex, or OpenCode. See [Remote MCP login](#remote-mcp-login).
 - Not yet the AWS CLI. SigV4 signs each request with the secret key, so a stub
-  swap is not enough. Re-signing in the proxy is on the roadmap.
+  swap is not enough. Signing requests in the proxy is on the roadmap.
 
 ## Quick start
 
@@ -167,16 +167,16 @@ Clavis closes the listener and stops the paste prompt when either input complete
 
 ## Run at login
 
-`serve` starts locked and asks nothing until the first connection arrives. Then it unlocks through
-dialogs, trying the slots in order: security keys first, with a PIN prompt if the slot requires one and
-a touch prompt, then the passphrase. A key that is not plugged in is skipped. The dialogs appear
-whether `serve` runs as a service or from a terminal.
+`serve` starts locked and asks nothing until the first connection arrives. If no enrolled key is connected,
+Clavis prompts for insertion and waits up to 60 seconds. Choose **Use passphrase** if a passphrase slot exists.
+After insertion, Clavis asks for the slot's PIN if required, then touch. Cancel stops the unlock.
+Databases with only a passphrase slot prompt directly for that passphrase. These dialogs also appear when `serve` runs from a terminal.
 
 Clavis locks automatically 10 hours after each successful unlock. Set `--lock-after 5m` for a shorter interval or `--lock-after 0` to disable it.
-Lock and unlock events show desktop notifications. The touch prompt closes when the key finishes; Cancel stops the unlock.
+Lock and unlock events show desktop notifications. The touch prompt closes when the key finishes. Cancel stops the unlock.
 After locking, the next HTTPS CONNECT prompts to unlock.
-Requests on an already-open tunnel can receive a locked error until then. “Allow for this session”
-grants survive an auto-lock and expire when the daemon restarts.
+Requests on an existing tunnel can receive a locked error until then. “Allow for this session”
+grants survive automatic locking and expire when the daemon restarts.
 
 Before starting either service, set its executable path to your binary's absolute path:
 `ExecStart` on Linux, or the first `ProgramArguments` entry on macOS.
@@ -249,24 +249,23 @@ compromised sandbox. It does not protect against a compromised host, and while a
 session grant is active the sandbox can make any request to the bound host.
 
 **At rest.** Secrets are encrypted with AES-256-GCM under a database encryption key (DBEK).
-The DBEK never leaves memory unwrapped. One or more key slots wrap the DBEK,
-LUKS-style:
+The DBEK never leaves memory unwrapped. One or more key slots wrap the DBEK.
+Each slot uses one of these methods:
 
-- a passphrase, through Argon2id;
+- a passphrase, through Argon2id.
 - a FIDO2 security key, through the CTAP2 `hmac-secret` extension and
-  libfido2, with a non-resident credential. User presence or user verification,
+  libfido2, with a nonresident credential. User presence or user verification,
   your choice at enrollment.
 
-Enroll a second key, or generate a recovery passphrase with
-`slot enroll --generate`, and a lost key is not a lost vault. The last slot
-cannot be revoked.
+Enroll another security key or a passphrase to keep access if you lose a security key.
+Use `slot enroll --generate` to generate a passphrase. The last slot cannot be revoked.
 
-**Audit.** Every decision is appended to an HMAC-chained log with the secret,
+**Audit.** Every decision is appended to a log with an HMAC chain and the secret,
 method, URL and outcome. `audit verify` walks the chain and reports the entries
 that fail.
 
 **Process.** Core dumps off, debugger attach denied, private file mode, memory
-locked where the limit allows. The dialog runs with an allow-listed environment
+locked where the limit allows. The dialog runs with only selected environment variables
 and the accessibility bus off.
 
 **Not exportable.** There is no command that prints a secret. Once imported, a

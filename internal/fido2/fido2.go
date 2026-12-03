@@ -1,7 +1,7 @@
 // Package fido2 obtains key material from a FIDO2 security key through the fido2-cred and fido2-assert
 // tools of libfido2 (fido2-tools on Fedora, libfido2 on Homebrew). CTAP2's hmac-secret extension gives an
-// assertion a second output: HMAC-SHA-256 of a caller-chosen salt under a random key that the device
-// created with the credential and never exports. The tools do the USB traffic; this package supplies
+// assertion a second output: HMAC-SHA-256 of a supplied salt under a random key that the device
+// created with the credential and never exports. The tools send USB requests. This package supplies
 // the request fields and PIN, and parses their output. Any CTAP2 key works.
 package fido2
 
@@ -36,13 +36,15 @@ const (
 	inputFD = "/dev/fd/3"
 )
 
-// Device is one plugged-in key as fido2-token lists it.
+// Device describes a connected security key as fido2-token lists it.
 type Device struct {
 	Path        string // what the tools take as the device argument
 	Name        string // the key's own name, "Yubico YubiKey OTP+FIDO+CCID"
 	Description string // vendor and product ids
-	PIN         bool   // a PIN is set on the key
 }
+
+// ErrNotFound means none of the connected keys answered for the enrolled credential.
+var ErrNotFound = errors.New("no enrolled security key connected")
 
 // Enroll runs authenticatorMakeCredential with the hmac-secret extension on device and returns the
 // credential id. The credential is not resident, so every later assertion must present the id. A key with
@@ -77,7 +79,7 @@ func Enroll(ctx context.Context, device string, pin []byte) ([]byte, error) {
 }
 
 // HMACSecret runs authenticatorGetAssertion with the hmac-secret extension on device, found by
-// DeviceWithCredential, and returns the extension output for salt. The device keeps two per-credential keys
+// DeviceWithCredential, and returns the extension output for salt. The device keeps two keys for each credential
 // and picks one by whether the user was verified, so a credential must be asked with a PIN every time or
 // never, or one salt gives two secrets. pin is nil for never.
 func HMACSecret(ctx context.Context, device string, credentialID, salt, pin []byte) ([]byte, error) {
@@ -110,14 +112,10 @@ func HMACSecret(ctx context.Context, device string, credentialID, salt, pin []by
 	return secret, nil
 }
 
-// DeviceWithCredential finds the plugged-in key holding the credential the way a browser does: an
-// assertion with user presence off, which a key without the credential answers with NO_CREDENTIALS at
-// once, no touch and no PIN. Any other answer, including a demand for verification, identifies the holder.
-func DeviceWithCredential(ctx context.Context, credentialID []byte) (string, error) {
-	devices, err := ListDevices(ctx)
-	if err != nil {
-		return "", err
-	}
+// DeviceWithCredential probes security keys without touch or PIN.
+// FIDO_ERR_PIN_REQUIRED identifies a candidate. HMACSecret and DBEK decryption must still succeed.
+func DeviceWithCredential(ctx context.Context, devices []Device, credentialID []byte) (string, error) {
+	var failure error
 	for _, device := range devices {
 		hash, err := crypto.RandomBytes(32)
 		if err != nil {
@@ -125,14 +123,25 @@ func DeviceWithCredential(ctx context.Context, credentialID []byte) (string, err
 		}
 		input := strings.Join([]string{b64Encode(hash), rpID, b64Encode(credentialID)}, "\n") + "\n"
 		_, err = run(ctx, "fido2-assert", []string{"-G", "-i", inputFD, "-t", "up=false", device.Path}, input, nil)
-		if err == nil || !strings.Contains(err.Error(), "NO_CREDENTIALS") {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		switch {
+		case err == nil || strings.HasSuffix(err.Error(), "FIDO_ERR_PIN_REQUIRED"):
 			return device.Path, nil
+		case strings.HasSuffix(err.Error(), "FIDO_ERR_NO_CREDENTIALS"):
+			continue
+		default:
+			failure = fmt.Errorf("probe security key %s: %w", device.Path, err)
 		}
 	}
-	return "", fmt.Errorf("none of the %d keys plugged in holds the credential", len(devices))
+	if failure != nil {
+		return "", failure
+	}
+	return "", ErrNotFound
 }
 
-// ListDevices parses fido2-token -L, one "<path>: vendor=..., product=... (name)" line per key.
+// ListDevices parses fido2-token -L. The list is empty when no key is connected.
 func ListDevices(ctx context.Context) ([]Device, error) {
 	lines, err := run(ctx, "fido2-token", []string{"-L"}, "", nil)
 	if err != nil {
@@ -149,20 +158,14 @@ func ListDevices(ctx context.Context) ([]Device, error) {
 		if i := strings.LastIndex(rest, " ("); i >= 0 && strings.HasSuffix(rest, ")") {
 			d.Name, d.Description = rest[i+2:len(rest)-1], rest[:i]
 		}
-		if d.PIN, err = hasPIN(ctx, d.Path); err != nil {
-			return nil, err
-		}
 		devices = append(devices, d)
-	}
-	if len(devices) == 0 {
-		return nil, errors.New("no security key plugged in")
 	}
 	return devices, nil
 }
 
-// hasPIN reads the clientPin option from fido2-token -I. An option the key reports as unset is printed
+// HasPIN reads the clientPin option from fido2-token -I. An option the key reports as unset is printed
 // with a "no" prefix, so "noclientPin" means no PIN and "clientPin" means one is set.
-func hasPIN(ctx context.Context, device string) (bool, error) {
+func HasPIN(ctx context.Context, device string) (bool, error) {
 	lines, err := run(ctx, "fido2-token", []string{"-I", device}, "", nil)
 	if err != nil {
 		return false, err

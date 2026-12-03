@@ -38,18 +38,18 @@ import (
 
 // App runs the clavisd commands. Tests replace the terminal with their own functions.
 type App struct {
-	Version     string                                                                 // shown at startup
-	DBPath      string                                                                 // database file
-	Store       *store.Store                                                           // open database; every command except Init needs it
-	Providers   map[string]oauth.Provider                                              // OAuth providers of the login command, by name
-	MCPClient   *http.Client                                                           // optional HTTP client for MCP login
-	ReadLine    func(ctx context.Context, label string, isHidden bool) ([]byte, error) // reads a response; a hidden answer is not shown
-	Select      func(ctx context.Context, label string, options []string) (int, error) // selects an option by index
-	ReadSecret  func() ([]byte, error)                                                 // reads the secret to import
-	Out         io.Writer                                                              // where command output goes
-	Err         io.Writer                                                              // where progress and diagnostics go
-	Interactive bool                                                                   // a terminal is attached: missing flags are asked for
-	PromptTouch func(context.Context, string, context.CancelFunc) (func(), error)      // shows a cancellable touch prompt; nil uses Err
+	Version     string                                                                       // shown at startup
+	DBPath      string                                                                       // database file
+	Store       *store.Store                                                                 // open database required by every command except Init
+	Providers   map[string]oauth.Provider                                                    // OAuth providers of the login command, by name
+	MCPClient   *http.Client                                                                 // optional HTTP client for MCP login
+	ReadLine    func(ctx context.Context, label string, isHidden bool) ([]byte, error)       // reads a response and hides it when requested
+	Select      func(ctx context.Context, label string, options []string) (int, error)       // selects an option by index
+	ReadSecret  func() ([]byte, error)                                                       // reads the secret to import
+	Out         io.Writer                                                                    // where command output goes
+	Err         io.Writer                                                                    // where progress and diagnostics go
+	Interactive bool                                                                         // a terminal is attached: missing flags are asked for
+	PromptKey   func(context.Context, string, bool, context.CancelCauseFunc) (func(), error) // shows GUI key prompts when configured, otherwise prints terminal guidance
 }
 
 // Default wires the App to the terminal. CLAVIS_DB overrides the database path.
@@ -76,7 +76,7 @@ func Default() (App, error) {
 
 // Init creates the database: a new DBEK, a new interception CA, and the first slot.
 func (a App) Init(ctx context.Context, backend string) error {
-	// Checked again by store.Create; this only saves asking for a factor for nothing.
+	// Avoid prompting for an existing database. store.Create checks again.
 	if _, err := os.Stat(a.DBPath); err == nil {
 		return fmt.Errorf("database %s already exists", a.DBPath)
 	}
@@ -317,7 +317,7 @@ func (a App) LoginMCP(ctx context.Context, name, address, scope string) error {
 		return fmt.Errorf("look up MCP name %q: %w", name, err)
 	}
 	if err == nil && sec.Kind != store.KindOAuth {
-		return fmt.Errorf("name %q belongs to a static secret; choose another name for MCP login", name)
+		return fmt.Errorf("name %q belongs to a static secret. Choose another name for MCP login", name)
 	}
 	if err := a.unlock(ctx); err != nil {
 		return fmt.Errorf("unlock database: %w", err)
@@ -397,7 +397,7 @@ func (a App) Serve(ctx context.Context, listen string, lockAfter time.Duration) 
 	if lockAfter < 0 {
 		return errors.New("--lock-after must be zero or positive")
 	}
-	a.PromptTouch = prompt.Touch
+	a.PromptKey = prompt.Key
 	a.Err = slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn).Writer()
 	p := &proxy.Proxy{Store: a.Store, LockAfter: lockAfter, Unlock: a.unlock, Approve: prompt.Approve, Providers: a.Providers}
 	slog.Info("Clavis "+a.Version+" listening", "addr", listen)
@@ -441,7 +441,7 @@ func (a App) VerifyAudit(ctx context.Context) error {
 	return fmt.Errorf("%d of %d entries fail the chain check", len(failed), count)
 }
 
-// --- helpers ---
+// Helpers.
 
 // newSlot wraps dbek under a new factor of the given backend, asked from the user or enrolled on a key.
 // generate makes the passphrase instead of asking for it, and prints it once.
@@ -463,9 +463,9 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		}
 		var passphrase []byte
 		if generate {
-			// 26 characters of base32, 130 bits: the backup for a user with one key.
+			// 26 base32 characters provide 130 bits of randomness.
 			passphrase = []byte(rand.Text())
-			if _, err := fmt.Fprintf(a.Out, "Recovery passphrase, shown once:\n\n  %s\n\n", passphrase); err != nil {
+			if _, err := fmt.Fprintf(a.Out, "Generated passphrase, shown once:\n\n  %s\n\n", passphrase); err != nil {
 				return store.Slot{}, fmt.Errorf("print passphrase: %w", err)
 			}
 		} else if passphrase, err = a.newPassphrase(ctx); err != nil {
@@ -481,6 +481,9 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		if err != nil {
 			return store.Slot{}, err
 		}
+		if len(devices) == 0 {
+			return store.Slot{}, errors.New("no security key plugged in")
+		}
 		names := make([]string, 0, len(devices))
 		for _, d := range devices {
 			names = append(names, d.Name+"  "+d.Description+"  "+d.Path)
@@ -492,7 +495,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		device := devices[choice]
 		slot.Label = device.Name
 		if a.Interactive {
-			// Two keys of one model look the same; a name tells them apart in slots.
+			// A name distinguishes slots for security keys of the same model.
 			answer, err := a.ReadLine(ctx, "(Optional) Name for this key", false)
 			if err != nil {
 				return store.Slot{}, fmt.Errorf("read name: %w", err)
@@ -503,7 +506,11 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		}
 		// The unlock policy is fixed at enrolment: the secret differs with and without the PIN.
 		var pin []byte
-		if device.PIN {
+		hasPIN, err := fido2.HasPIN(ctx, device.Path)
+		if err != nil {
+			return store.Slot{}, fmt.Errorf("read key PIN policy: %w", err)
+		}
+		if hasPIN {
 			choice, err := a.choose(ctx, "Unlock with", []string{"PIN + touch", "Touch only"})
 			if err != nil {
 				return store.Slot{}, err
@@ -518,9 +525,9 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 			a.say("%s has no PIN: touch only will unlock it", slot.Label)
 		}
 		touchPrompt := slot.Label + ": touch your security key"
-		touchCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		dismiss, err := a.touch(touchCtx, touchPrompt, cancel)
+		touchCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		dismiss, err := a.keyPrompt(touchCtx, touchPrompt, false, cancel)
 		if err != nil {
 			return store.Slot{}, err
 		}
@@ -535,7 +542,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		if slot.Salt, err = crypto.RandomBytes(fido2.SaltSize); err != nil {
 			return store.Slot{}, fmt.Errorf("generate salt: %w", err)
 		}
-		if kek, err = a.wrappingKey(ctx, slot, pin, touchPrompt); err != nil {
+		if kek, err = a.wrappingKey(ctx, slot, device.Path, pin, touchPrompt); err != nil {
 			return store.Slot{}, err
 		}
 	default:
@@ -564,8 +571,8 @@ func (a App) newPassphrase(ctx context.Context) ([]byte, error) {
 	return passphrase, nil
 }
 
-// wrappingKey rebuilds the key that wraps the DBEK of a slot, asking the user or the key.
-func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte, touchPrompt string) ([]byte, error) {
+// wrappingKey derives a slot's wrapping key from a passphrase or a FIDO2 security key.
+func (a App) wrappingKey(ctx context.Context, slot store.Slot, devicePath string, pin []byte, touchPrompt string) ([]byte, error) {
 	switch slot.Backend {
 	case store.BackendPassphrase:
 		passphrase, err := a.ReadLine(ctx, "Enter your passphrase to unlock the Clavis database", true)
@@ -574,10 +581,7 @@ func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte, touch
 		}
 		return crypto.KeyFromPassphrase(passphrase, slot.Salt), nil
 	case store.BackendFIDO2:
-		device, err := fido2.DeviceWithCredential(ctx, slot.Credential)
-		if err != nil {
-			return nil, fmt.Errorf("find security key: %w", err)
-		}
+		var err error
 		if !slot.PIN {
 			pin = nil
 		} else if pin == nil {
@@ -586,13 +590,13 @@ func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte, touch
 			}
 			defer clear(pin)
 		}
-		touchCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		dismiss, err := a.touch(touchCtx, touchPrompt, cancel)
+		touchCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		dismiss, err := a.keyPrompt(touchCtx, touchPrompt, false, cancel)
 		if err != nil {
 			return nil, err
 		}
-		secret, err := fido2.HMACSecret(touchCtx, device, slot.Credential, slot.Salt, pin)
+		secret, err := fido2.HMACSecret(touchCtx, devicePath, slot.Credential, slot.Salt, pin)
 		if touchCtx.Err() != nil {
 			err = touchCtx.Err()
 		}
@@ -625,11 +629,15 @@ func (a App) unlock(ctx context.Context) error {
 	return nil
 }
 
-// unlockWith tries the FIDO2 slots first (skipped when no key answers) then the passphrase slot.
+// unlockWith tries security key candidates before a passphrase.
 func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []byte, error) {
 	meta, err := a.Store.GetMeta(ctx)
 	if err != nil {
 		return store.Meta{}, nil, fmt.Errorf("load meta: %w", err)
+	}
+	unlockCandidates, err := a.waitForSecurityKey(ctx, slots)
+	if err != nil {
+		return store.Meta{}, nil, fmt.Errorf("find security key: %w", err)
 	}
 	var failure error
 	for _, backend := range []store.Backend{store.BackendFIDO2, store.BackendPassphrase} {
@@ -637,10 +645,14 @@ func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []
 			if slot.Backend != backend {
 				continue
 			}
+			devicePath, connected := unlockCandidates[slot.ID]
+			if backend == store.BackendFIDO2 && !connected {
+				continue
+			}
 			if failure != nil {
 				a.say("%v", failure)
 			}
-			kek, err := a.wrappingKey(ctx, slot, nil, "Touch "+slot.Label+" to unlock the Clavis database")
+			kek, err := a.wrappingKey(ctx, slot, devicePath, nil, "Touch "+slot.Label+" to unlock the Clavis database")
 			if err != nil {
 				failure = fmt.Errorf("slot %d (%s): %w", slot.ID, slot.Label, err)
 				if errors.Is(err, context.Canceled) {
@@ -661,6 +673,88 @@ func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []
 		failure = errors.New("no slots available to unlock the database")
 	}
 	return store.Meta{}, nil, failure
+}
+
+// waitForSecurityKey waits for a FIDO2 security key candidate, or returns nil to use a passphrase.
+func (a App) waitForSecurityKey(ctx context.Context, slots []store.Slot) (map[int64]string, error) {
+	if !slices.ContainsFunc(slots, func(slot store.Slot) bool { return slot.Backend == store.BackendFIDO2 }) {
+		return nil, nil
+	}
+	timeoutCtx, cancelTimeout := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithCancelCause(timeoutCtx)
+	defer func() {
+		cancel(nil)
+		cancelTimeout()
+	}()
+	unlockCandidates, err := findUnlockCandidates(ctx, slots)
+	if cause := context.Cause(ctx); cause != nil {
+		return nil, cause
+	}
+	if err != nil || len(unlockCandidates) != 0 {
+		return unlockCandidates, err
+	}
+	hasPassphrase := slices.ContainsFunc(slots, func(slot store.Slot) bool { return slot.Backend == store.BackendPassphrase })
+	// Terminal commands try an available passphrase immediately. Scripts never wait for insertion.
+	if a.PromptKey == nil {
+		if hasPassphrase {
+			a.say("%v. Using passphrase", fido2.ErrNotFound)
+			return nil, nil
+		}
+		if !a.Interactive {
+			return nil, fido2.ErrNotFound
+		}
+	}
+	dismiss, err := a.keyPrompt(ctx, "Insert your security key to unlock the Clavis database", hasPassphrase, cancel)
+	if err != nil {
+		return nil, err
+	}
+	defer dismiss()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	// Wait up to 60 seconds for a FIDO2 security key, unless the user cancels.
+	for ctx.Err() == nil && err == nil && len(unlockCandidates) == 0 {
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+			unlockCandidates, err = findUnlockCandidates(ctx, slots)
+		}
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		if hasPassphrase && errors.Is(cause, prompt.ErrUsePassphrase) {
+			return nil, nil
+		}
+		return nil, cause
+	}
+	return unlockCandidates, err
+}
+
+// findUnlockCandidates maps enrolled FIDO2 slot IDs to candidate security key device paths.
+// Candidates take precedence over probe errors.
+func findUnlockCandidates(ctx context.Context, slots []store.Slot) (map[int64]string, error) {
+	devices, err := fido2.ListDevices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	unlockCandidates := make(map[int64]string)
+	var failure error
+	for _, slot := range slots {
+		if slot.Backend != store.BackendFIDO2 {
+			continue
+		}
+		devicePath, err := fido2.DeviceWithCredential(ctx, devices, slot.Credential)
+		switch {
+		case err == nil:
+			unlockCandidates[slot.ID] = devicePath
+		case errors.Is(err, fido2.ErrNotFound):
+			continue
+		default:
+			failure = err
+		}
+	}
+	if len(unlockCandidates) != 0 {
+		return unlockCandidates, nil
+	}
+	return nil, failure
 }
 
 // readMCPCallback receives the browser response. The SDK also validates state and issuer.
@@ -728,7 +822,7 @@ func (a App) readLoginCallback(ctx context.Context, loginURL, redirectURL string
 	default:
 	}
 	if err == nil && query.Get("error") != "" {
-		err = errors.New("authorization failed; run login again")
+		err = errors.New("authorization failed. Run login again")
 	}
 	return query, err
 }
@@ -753,7 +847,7 @@ func (a App) readLoginPaste(ctx context.Context, redirect *url.URL, state string
 	} else {
 		code, pastedState, hasState := strings.Cut(response, "#")
 		if !hasState {
-			pastedState = state // a bare code has no state to check; the exchange still uses PKCE
+			pastedState = state // A bare code has no state to check. The exchange still uses PKCE.
 		}
 		query = url.Values{"code": {code}, "state": {pastedState}}
 	}

@@ -2,6 +2,7 @@ package fido2
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +20,7 @@ func fakeTools(t *testing.T, devices ...string) {
 			t.Fatal(err)
 		}
 	}
-	// -L lists the devices; -I reports a PIN on every key except one whose path says "nopin".
+	// -L lists the devices. -I reports a PIN on every security key except one whose path says "nopin".
 	token := []string{"#!/bin/sh", `case "$1" in -I) case "$2" in *nopin*) echo "options: rk, up, noclientPin";; *) echo "options: rk, up, clientPin";; esac; exit 0;; esac`}
 	for _, d := range devices {
 		token = append(token, "echo '"+d+": vendor=0x1050, product=0x0407 (Yubico YubiKey)'")
@@ -34,10 +35,11 @@ read pin; [ ${#pin} -ge 4 ] || { echo "fido2-cred: PIN required" >&2; exit 1; }
 echo "$hash"; echo "$rp"; echo packed; echo YXV0aGRhdGE=; echo Y3JlZC1pZC0x; echo cHVia2V5; echo c2ln
 `)
 	// The device is the last argument. One whose path says "other" holds no credential and refuses, as a
-	// stranger's key would. A probe (no -h) gets no hmac line; a real call gets one.
+	// stranger's key would. A probe (no -h) gets no hmac line. A real call gets one.
 	write("fido2-assert", `#!/bin/sh
 all="$*"; eval "device=\${$#}"
 case "$device" in *other*) echo "fido2-assert: fido_dev_get_assert: FIDO_ERR_NO_CREDENTIALS" >&2; exit 1 ;; esac
+case "$device" in *broken*) echo "fido2-assert: fido_dev_get_assert: FIDO_ERR_RX" >&2; exit 1 ;; esac
 while [ $# -gt 1 ]; do case "$1" in -i) exec 3<"$2";; esac; shift; done
 read hash <&3; read rp <&3; read cred <&3; read salt <&3
 case "$all" in *pin=true*) printf 'Enter PIN for %s: ' "$device" >&2; read pin; [ ${#pin} -ge 4 ] || { echo "fido2-assert: PIN required" >&2; exit 1; } ;; esac
@@ -51,8 +53,13 @@ func TestEnrollReturnsTheCredentialID(t *testing.T) {
 	fakeTools(t, "/dev/hidraw9", "/dev/nopin10")
 	devices, err := ListDevices(t.Context())
 	if err != nil || len(devices) != 2 || devices[1].Path != "/dev/nopin10" || devices[0].Name != "Yubico YubiKey" ||
-		devices[0].Description != "vendor=0x1050, product=0x0407" || !devices[0].PIN || devices[1].PIN {
+		devices[0].Description != "vendor=0x1050, product=0x0407" {
 		t.Fatalf("Devices = %+v, %v", devices, err)
+	}
+	for i, device := range devices {
+		if pin, err := HasPIN(t.Context(), device.Path); err != nil || pin != (i == 0) {
+			t.Fatalf("HasPIN(%s) = %v, %v", device.Path, pin, err)
+		}
 	}
 	id, err := Enroll(t.Context(), devices[0].Path, []byte("1234"))
 	if err != nil || string(id) != "cred-id-1" {
@@ -84,8 +91,12 @@ func TestToolPINPromptIsNotPrinted(t *testing.T) {
 }
 
 func TestSecretAsksOnlyTheKeyThatHoldsTheCredential(t *testing.T) {
-	fakeTools(t, "/dev/other", "/dev/hidraw9")
-	device, err := DeviceWithCredential(t.Context(), []byte("cred-id-1"))
+	fakeTools(t, "/dev/other", "/dev/broken", "/dev/hidraw9")
+	devices, err := ListDevices(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, err := DeviceWithCredential(t.Context(), devices, []byte("cred-id-1"))
 	if err != nil || device != "/dev/hidraw9" {
 		t.Fatalf("DeviceWithCredential with a stranger's key first = %q, %v", device, err)
 	}
@@ -94,8 +105,9 @@ func TestSecretAsksOnlyTheKeyThatHoldsTheCredential(t *testing.T) {
 		t.Fatalf("Secret = %d bytes, %v", len(secret), err)
 	}
 	fakeTools(t, "/dev/other")
-	_, err = DeviceWithCredential(t.Context(), []byte("cred-id-1"))
-	if err == nil || !strings.Contains(err.Error(), "holds the credential") {
+	devices = devices[:1]
+	_, err = DeviceWithCredential(t.Context(), devices, []byte("cred-id-1"))
+	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("a stranger's key alone: %v", err)
 	}
 }
@@ -130,12 +142,38 @@ func TestSecretDependsOnTheSalt(t *testing.T) {
 
 func TestNoKeyAndNoToolsFail(t *testing.T) {
 	fakeTools(t)
-	if _, err := ListDevices(t.Context()); err == nil || !strings.Contains(err.Error(), "no security key") {
-		t.Fatalf("Devices without a key: %v", err)
+	if devices, err := ListDevices(t.Context()); err != nil || len(devices) != 0 {
+		t.Fatalf("Devices without a key: %v, %v", devices, err)
 	}
 	t.Setenv("PATH", t.TempDir())
 	if _, err := ListDevices(t.Context()); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("Devices without tools: %v", err)
+	}
+}
+
+func TestProbeDistinguishesAbsenceFromFailure(t *testing.T) {
+	for _, tt := range []struct {
+		response string
+		match    bool
+		absent   bool
+	}{
+		{"FIDO_ERR_NO_CREDENTIALS", false, true},
+		{"FIDO_ERR_PIN_REQUIRED", true, false},
+		{"FIDO_ERR_RX", false, false},
+		{"FIDO_ERR_PIN_BLOCKED", false, false},
+	} {
+		t.Run(tt.response, func(t *testing.T) {
+			dir := t.TempDir()
+			script := "#!/bin/sh\necho 'fido2-assert: fido_dev_get_assert: " + tt.response + "' >&2\nexit 1\n"
+			if err := os.WriteFile(filepath.Join(dir, "fido2-assert"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir)
+			device, err := DeviceWithCredential(t.Context(), []Device{{Path: "/dev/key"}}, []byte("cred"))
+			if (err == nil) != tt.match || (device != "") != tt.match || errors.Is(err, ErrNotFound) != tt.absent {
+				t.Fatalf("probe = %q, %v", device, err)
+			}
+		})
 	}
 }
 
@@ -159,7 +197,7 @@ func TestEnrollValidatesTheCredentialIDField(t *testing.T) {
 					t.Fatalf("Enroll = %q, %v", id, err)
 				}
 			} else if err == nil || !strings.Contains(err.Error(), tt.wantError) || strings.Contains(err.Error(), "%!") {
-				t.Fatalf("Enroll = %q, %v; want %s", id, err, tt.wantError)
+				t.Fatalf("Enroll = %q, %v. Want %s", id, err, tt.wantError)
 			}
 		})
 	}

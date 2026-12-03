@@ -27,6 +27,8 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/reznik99/clavisd/internal/oauth"
+	"github.com/reznik99/clavisd/internal/prompt"
+	"github.com/reznik99/clavisd/internal/proxy"
 	"github.com/reznik99/clavisd/internal/store"
 	"github.com/reznik99/clavisd/internal/vault"
 )
@@ -467,7 +469,7 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 					callback := callbackFor(address)
 					status, page := visitCallback(t, http.MethodGet, callback, "")
 					if status != http.StatusOK || !strings.Contains(page, "Authorization received") || strings.Contains(page, "browser-code") {
-						t.Fatalf("callback status = %d; page = %s", status, page)
+						t.Fatalf("callback status = %d, page = %s", status, page)
 					}
 				}
 				app := App{
@@ -550,7 +552,7 @@ func TestLoginCallbackRejectsUnrelatedRequests(t *testing.T) {
 		}
 		// Rejected requests must leave the listener available for the actual browser redirect.
 		if status, page := visitCallback(t, http.MethodGet, valid, ""); status != http.StatusOK || strings.Contains(page, "browser-code") {
-			t.Fatalf("valid callback status = %d; page = %s", status, page)
+			t.Fatalf("valid callback status = %d, page = %s", status, page)
 		}
 		return waitForLoginCancellation(ctx, "", false)
 	}}
@@ -724,7 +726,7 @@ func TestListAuditAndVerifyAudit(t *testing.T) {
 	}
 
 	if err := app.ListAudit(ctx, 1); err != nil || !strings.Contains(out.String(), "deny") || strings.Contains(out.String(), "allow-once") {
-		t.Fatalf("ListAudit printed %q, %v; want only the newest entry", out.String(), err)
+		t.Fatalf("ListAudit printed %q, %v. Want only the newest entry", out.String(), err)
 	}
 	out.Reset()
 	if err := app.VerifyAudit(ctx); err != nil || out.String() != "2 entries, chain intact\n" {
@@ -741,7 +743,7 @@ func TestListAuditAndVerifyAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := app.VerifyAudit(ctx); err == nil || !strings.Contains(out.String(), "forged") || strings.Contains(out.String(), "github") {
-		t.Fatalf("VerifyAudit printed %q, %v; want only the failed entry", out.String(), err)
+		t.Fatalf("VerifyAudit printed %q, %v. Want only the failed entry", out.String(), err)
 	}
 }
 
@@ -756,12 +758,13 @@ func fakeFIDO2(t *testing.T, key string) {
 		}
 	}
 	write("fido2-token", "#!/bin/sh\ncase \"$1\" in -I) case \"$2\" in *nopin*) echo 'options: rk, up, noclientPin';; *) echo 'options: rk, up, clientPin';; esac; exit 0;; esac\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\n")
-	// Input comes from the -i file; a key with a PIN reads it from stdin, as the real tools do without a terminal.
+	// Input comes from the -i file. A security key's PIN comes from stdin, as the real tools read it without a terminal.
 	fromFile := "while [ $# -gt 1 ]; do case \"$1\" in -i) exec 3<\"$2\";; esac; shift; done\n"
 	write("fido2-cred", "#!/bin/sh\neval \"device=\\${$#}\"\n"+fromFile+"read h <&3; read r <&3; read u <&3; read i <&3\n"+
 		"case \"$device\" in *nopin*) ;; *) read pin; [ -n \"$pin\" ] || { echo 'PIN required' >&2; exit 1; } ;; esac\n"+
 		"echo $h; echo $r; echo packed; echo YXV0aA==; echo Y3JlZC0x; echo cHVi; echo c2ln\n")
 	write("fido2-assert", "#!/bin/sh\nall=\"$*\"\n"+fromFile+"read h <&3; read r <&3; read c <&3; read s <&3\n"+
+		"[ \"$c\" = Y3JlZC0x ] || { echo 'FIDO_ERR_NO_CREDENTIALS' >&2; exit 1; }\n"+
 		"case \"$all\" in *pin=true*) read pin; [ -n \"$pin\" ] || { echo 'PIN required' >&2; exit 1; } ;; esac\n"+
 		"echo $h; echo $r; echo YXV0aA==; echo c2ln\n"+
 		"printf '%s' \"$s$c"+key+"\" | openssl dgst -sha256 -binary | base64\n")
@@ -806,6 +809,202 @@ func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 	}
 }
 
+func TestConnectWaitsForAnEnrolledKey(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		pin        bool
+		recovery   bool
+		wantStatus int
+		wantEvents string
+	}{
+		{"insert touch only", false, false, 200, "insert,touch"},
+		{"insert PIN", true, false, 200, "insert,PIN,touch"},
+		{"second key connected", true, false, 200, "PIN,touch"},
+		{"unrelated key", true, false, 200, "insert,PIN,touch"},
+		{"reused device path", true, false, 200, "insert,PIN,touch"},
+		{"passphrase", true, true, 200, "insert,passphrase"},
+		{"cancel", true, true, 503, "insert"},
+		{"timeout", true, true, 503, "insert"},
+		{"broken discovery", true, false, 503, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeFIDO2(t, "key-A")
+			app := App{
+				DBPath: filepath.Join(t.TempDir(), "clavis.db"), Out: io.Discard, Err: io.Discard, Interactive: true,
+				ReadLine: func(context.Context, string, bool) ([]byte, error) { return []byte("1234"), nil },
+				Select: func(_ context.Context, label string, _ []string) (int, error) {
+					if label == "Unlock with" && !tt.pin {
+						return 1, nil
+					}
+					return 0, nil
+				},
+			}
+			if err := app.Init(t.Context(), "fido2"); err != nil {
+				t.Fatal(err)
+			}
+			st, err := store.Open(app.DBPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			app.Store = st
+			if tt.recovery {
+				if err := app.Enroll(t.Context(), "passphrase", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.name == "second key connected" {
+				slots, err := st.Slots(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				absent := slots[0]
+				absent.Credential = []byte("absent")
+				for _, slot := range []store.Slot{absent, slots[0]} {
+					if _, err := st.AddSlot(t.Context(), slot); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := st.DeleteSlot(t.Context(), slots[0].ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st.SetVault(nil)
+			token, err := exec.LookPath("fido2-token")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Dir(token)
+			manifest, probes := filepath.Join(dir, "devices"), filepath.Join(dir, "probes")
+			connected := []byte("/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)\n")
+			var initial []byte
+			if tt.name == "second key connected" || tt.name == "reused device path" {
+				initial = connected
+			}
+			if tt.name == "unrelated key" {
+				initial = []byte("/dev/other: vendor=0x1050, product=0x0407 (other key)\n")
+			}
+			if err := os.WriteFile(manifest, initial, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("CLAVIS_TEST_DEVICES", manifest)
+			t.Setenv("CLAVIS_TEST_PROBES", probes)
+			listing := "#!/bin/sh\ncat \"$CLAVIS_TEST_DEVICES\"\n"
+			if tt.name == "unrelated key" || tt.name == "reused device path" {
+				// Keep the wrong key connected across two polls, then insert the enrolled key.
+				listing = `#!/bin/sh
+n=$(cat "$CLAVIS_TEST_DEVICES.count" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$CLAVIS_TEST_DEVICES.count"
+if [ "$n" -ge 4 ]; then
+  echo '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'
+else
+  cat "$CLAVIS_TEST_DEVICES"
+fi
+`
+			}
+			if tt.name == "broken discovery" {
+				listing = "#!/bin/sh\necho 'USB unavailable' >&2\nexit 1\n"
+			}
+			if err := os.WriteFile(token, []byte(listing), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			assert := filepath.Join(dir, "fido2-assert")
+			script, err := os.ReadFile(assert)
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe := "case \"$*\" in *' -h '*) ;; *) echo probe >> \"$CLAVIS_TEST_PROBES\";; esac\n" +
+				"case \"$*\" in */dev/other*) echo FIDO_ERR_NO_CREDENTIALS >&2; exit 1;; esac\n"
+			if tt.name == "reused device path" {
+				probe += "[ \"$(cat \"$CLAVIS_TEST_DEVICES.count\")\" -ge 4 ] || { echo FIDO_ERR_NO_CREDENTIALS >&2; exit 1; }\n"
+			}
+			script = bytes.Replace(script, []byte("#!/bin/sh\n"), []byte("#!/bin/sh\n"+probe), 1)
+			if err := os.WriteFile(assert, script, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			// The HTTP test must not create desktop notifications on the machine running it.
+			for _, tool := range []string{"zenity", "osascript"} {
+				if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var events []string
+			var insertionOpen bool
+			app.ReadLine = func(ctx context.Context, label string, _ bool) ([]byte, error) {
+				if ctx.Err() != nil || insertionOpen {
+					return nil, errors.New("insertion prompt was not dismissed before PIN/passphrase")
+				}
+				if strings.Contains(label, "PIN") {
+					events = append(events, "PIN")
+				} else {
+					events = append(events, "passphrase")
+				}
+				return []byte("1234"), nil
+			}
+			app.PromptKey = func(_ context.Context, text string, recovery bool, cancel context.CancelCauseFunc) (func(), error) {
+				if strings.HasPrefix(text, "Insert") {
+					events = append(events, "insert")
+					insertionOpen = true
+					if recovery != tt.recovery {
+						return nil, errors.New("incorrect passphrase option")
+					}
+					switch tt.name {
+					case "passphrase":
+						cancel(prompt.ErrUsePassphrase)
+					case "cancel":
+						cancel(context.Canceled)
+					case "timeout":
+						cancel(context.DeadlineExceeded)
+					case "unrelated key", "reused device path":
+					default:
+						if err := os.WriteFile(manifest, connected, 0o600); err != nil {
+							return nil, err
+						}
+					}
+				} else {
+					if insertionOpen || recovery {
+						return nil, errors.New("incorrect touch prompt")
+					}
+					events = append(events, "touch")
+				}
+				return func() { insertionOpen = false; cancel(nil) }, nil
+			}
+			done := make(chan struct{})
+			p := &proxy.Proxy{Store: st, Unlock: func(ctx context.Context) error { defer close(done); return app.unlock(ctx) }}
+			server := httptest.NewServer(p.Handler())
+			defer server.Close()
+			dialer := net.Dialer{Timeout: 5 * time.Second}
+			conn, err := dialer.DialContext(t.Context(), "tcp", strings.TrimPrefix(server.URL, "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = response.Body.Close() }()
+			<-done
+			if response.StatusCode != tt.wantStatus || (st.Vault() != nil) != (tt.wantStatus == 200) || strings.Join(events, ",") != tt.wantEvents {
+				t.Fatalf("status=%d, unlocked=%v, events=%v", response.StatusCode, st.Vault() != nil, events)
+			}
+			if tt.name == "unrelated key" || tt.name == "reused device path" {
+				calls, err := os.ReadFile(probes)
+				if err != nil || bytes.Count(calls, []byte("probe\n")) != 4 {
+					t.Fatalf("want one credential probe per device scan: %q, %v", calls, err)
+				}
+			}
+		})
+	}
+}
+
 func TestInitRejectsAnUnknownBackend(t *testing.T) {
 	app := App{Err: io.Discard, DBPath: filepath.Join(t.TempDir(), "clavis.db")}
 	if err := app.Init(t.Context(), "tpm"); err == nil || !strings.Contains(err.Error(), "unknown backend") {
@@ -837,7 +1036,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	})
 	app.Store = st
 
-	// A key is enrolled with the passphrase as proof; from then on the key opens the database alone.
+	// The passphrase unlocks the database to enroll a security key. The security key can then unlock it alone.
 	fakeFIDO2(t, "key-A")
 	q0 := &answers{queue: []string{passphrase, "1", "", "1", "1234"}} // passphrase as proof, the one key, keep the name, PIN and touch, the PIN
 	app.ReadLine, app.Select, app.Interactive = q0.readLine, q0.selectOption, true
@@ -853,9 +1052,9 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	}
 	app.ReadLine = pinOnly
 	var shown, dismissed int
-	app.PromptTouch = func(_ context.Context, _ string, cancel context.CancelFunc) (func(), error) {
+	app.PromptKey = func(_ context.Context, _ string, _ bool, cancel context.CancelCauseFunc) (func(), error) {
 		shown++
-		return func() { dismissed++; cancel() }, nil
+		return func() { dismissed++; cancel(nil) }, nil
 	}
 	if err := app.unlock(ctx); err != nil {
 		t.Fatal(err)
@@ -864,19 +1063,19 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 		t.Fatalf("touch prompts: shown %d, dismissed %d", shown, dismissed)
 	}
 	st.SetVault(nil)
-	app.PromptTouch = func(_ context.Context, _ string, cancel context.CancelFunc) (func(), error) {
-		cancel()
+	app.PromptKey = func(_ context.Context, _ string, _ bool, cancel context.CancelCauseFunc) (func(), error) {
+		cancel(nil)
 		return func() {}, nil
 	}
 	if err := app.unlock(ctx); !errors.Is(err, context.Canceled) || st.Vault() != nil {
 		t.Fatalf("cancelled touch must leave the database locked: %v", err)
 	}
-	app.PromptTouch = nil
+	app.PromptKey = nil
 	if err := app.Enroll(ctx, "passphrase", false); err == nil || !strings.Contains(err.Error(), "exists already") {
 		t.Fatalf("second passphrase slot: %v", err)
 	}
 
-	// Revoking the passphrase slot needs the key; revoking the last slot is refused.
+	// Revoking the passphrase slot needs the security key. Revoking the last slot is refused.
 	if err := app.Revoke(ctx, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -906,7 +1105,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	}
 	app.Interactive = false
 
-	// A generated recovery passphrase is printed once and opens the database when the key is gone.
+	// A generated passphrase is printed once and unlocks the database without a security key.
 	out.Reset()
 	app.ReadLine = pinOnly
 	if err := app.Enroll(ctx, "passphrase", true); err != nil {
@@ -914,7 +1113,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	}
 	recovery := regexp.MustCompile(`\n  ([A-Z2-7]{26})\n`).FindStringSubmatch(out.String())
 	if recovery == nil {
-		t.Fatalf("no recovery passphrase printed:\n%s", out.String())
+		t.Fatalf("no generated passphrase printed:\n%s", out.String())
 	}
 	tools := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tools, "fido2-token"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
@@ -925,19 +1124,19 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	app.Err = &diagnostics
 	var readError error
 	app.ReadLine = func(_ context.Context, label string, _ bool) ([]byte, error) {
-		if label != "Enter your passphrase to unlock the Clavis database" || !strings.HasSuffix(diagnostics.String(), "find security key: no security key plugged in\n") {
+		if label != "Enter your passphrase to unlock the Clavis database" || !strings.HasSuffix(diagnostics.String(), "no enrolled security key connected. Using passphrase\n") {
 			t.Fatalf("prompted %q without explaining the missing key: %s", label, diagnostics.String())
 		}
 		return []byte(recovery[1]), readError
 	}
 	if err := app.Import(ctx, "recovered", "api.example"); err != nil {
-		t.Fatalf("import with the recovery passphrase: %v", err)
+		t.Fatalf("import with the passphrase: %v", err)
 	}
 	readError = errors.New("terminal unavailable")
-	if err := app.Import(ctx, "rejected", "api.example"); !errors.Is(err, readError) || strings.Contains(err.Error(), "no security key") {
+	if err := app.Import(ctx, "rejected", "api.example"); !errors.Is(err, readError) || strings.Contains(err.Error(), "no enrolled security key") {
 		t.Fatalf("failed unlock must retain its cause without repeating the missing key: %v", err)
 	}
-	if strings.Count(diagnostics.String(), "no security key plugged in") != 2 || strings.Contains(diagnostics.String(), readError.Error()) {
+	if strings.Count(diagnostics.String(), "no enrolled security key connected") != 2 || strings.Contains(diagnostics.String(), readError.Error()) {
 		t.Fatalf("slot failures must be reported once per attempt: %s", diagnostics.String())
 	}
 	out.Reset()

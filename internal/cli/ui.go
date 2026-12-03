@@ -76,13 +76,13 @@ func (a App) say(format string, args ...any) {
 	_, _ = fmt.Fprintf(a.Err, format+"\n", args...)
 }
 
-// touch shows a prompt until dismissed; terminal commands print the guidance instead.
-func (a App) touch(ctx context.Context, text string, cancel context.CancelFunc) (func(), error) {
-	if a.PromptTouch == nil {
+// keyPrompt shows insertion or touch guidance until dismissed. Terminal commands print it instead.
+func (a App) keyPrompt(ctx context.Context, text string, passphrase bool, cancel context.CancelCauseFunc) (func(), error) {
+	if a.PromptKey == nil {
 		a.say("%s", text)
 		return func() {}, nil
 	}
-	return a.PromptTouch(ctx, text, cancel)
+	return a.PromptKey(ctx, text, passphrase, cancel)
 }
 
 func readLine(ctx context.Context, label string, isHidden bool) ([]byte, error) {

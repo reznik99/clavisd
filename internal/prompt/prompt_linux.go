@@ -17,7 +17,7 @@ const (
 
 // zenityEnv is what zenity needs: the display, the session bus and directories GTK reads its settings from,
 // and the locale. The two extras keep the dialog off the accessibility bus, through which any process of the
-// same user could press its buttons; screen readers cannot see it either.
+// same user could press its buttons. Screen readers cannot see it either.
 var zenityEnv = []string{
 	"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS",
 	"HOME", "XDG_CONFIG_HOME", "XDG_DATA_DIRS", "XDG_CURRENT_DESKTOP", "PATH", "LANG", "LC_ALL",
@@ -35,12 +35,15 @@ func Password(label string) ([]byte, error) {
 	return bytes.TrimSuffix(out, []byte("\n")), nil
 }
 
-// Touch stays visible while the key waits; Cancel or timeout cancels the key operation.
-func Touch(ctx context.Context, text string, cancel context.CancelFunc) (func(), error) {
+// Key stays visible until insertion or touch finishes. It can offer a button to use a passphrase instead.
+func Key(ctx context.Context, text string, passphrase bool, cancel context.CancelCauseFunc) (func(), error) {
 	cmd := exec.CommandContext(ctx, "zenity", "--info", "--title=Clavis", "--text="+text,
 		"--no-markup", "--ok-label=Cancel", "--icon-name=dialog-password-symbolic", "--timeout="+timeoutSeconds)
+	if passphrase {
+		cmd.Args = append(cmd.Args, "--extra-button="+labelPassphrase)
+	}
 	cmd.Env = environment(zenityEnv, "NO_AT_BRIDGE=1", "GTK_A11Y=none")
-	return startTouch(cmd, cancel)
+	return startKeyPrompt(cmd, cancel)
 }
 
 // Notice shows text as a notification, for a daemon with no terminal. A notification takes no focus, so a
@@ -60,7 +63,7 @@ func Approve(ctx context.Context, r Request) (Decision, error) {
 		"--title=Clavis",
 		"--text="+r.message(),
 		"--no-markup",
-		"--icon-name=dialog-password-symbolic", // zenity 3 knows only this spelling; zenity 4 accepts it with a deprecation notice
+		"--icon-name=dialog-password-symbolic", // Required by zenity 3. Zenity 4 accepts it with a deprecation notice.
 		"--ok-label="+labelOnce,
 		"--cancel-label="+labelDeny,
 		"--extra-button="+labelSession,
