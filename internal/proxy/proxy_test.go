@@ -213,6 +213,55 @@ func TestSessionGrantAsksOnce(t *testing.T) {
 	}
 }
 
+func TestAutoLockNotifiesAndKeepsSessionGrants(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "events")
+	for _, tool := range []string{"zenity", "osascript"} {
+		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n", events)
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f := newFixture(t, prompt.AllowSession)
+	v := f.proxy.Store.Vault()
+	f.proxy.Store.SetVault(nil)
+	f.proxy.LockAfter = time.Second
+	var unlocks int
+	f.proxy.Unlock = func(context.Context) error {
+		unlocks++
+		f.proxy.Store.SetVault(v)
+		return nil
+	}
+	for range 2 {
+		if status := f.get(t, f.bound.URL, false); status != http.StatusOK {
+			t.Fatalf("status = %d", status)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		output, _ := os.ReadFile(events)
+		if strings.Contains(string(output), "Clavis database locked") {
+			if f.proxy.Store.Vault() != nil || strings.Count(string(output), "Clavis database unlocked") != 1 {
+				t.Fatalf("expected one unlock notification followed by a lock: %s", output)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lock notification missing: %s", output)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.proxy.LockAfter = 0
+	f.client.CloseIdleConnections() // The next CONNECT must unlock again.
+	if status := f.get(t, f.bound.URL, false); status != http.StatusOK {
+		t.Fatalf("status after lock = %d", status)
+	}
+	if unlocks != 2 || f.asked != 1 {
+		t.Fatalf("got %d unlocks and %d approvals; want two unlocks and one approval", unlocks, f.asked)
+	}
+}
+
 func TestOpenDialogDoesNotBlockGrantedSecret(t *testing.T) {
 	f := newFixture(t, prompt.AllowSession)
 	f.get(t, f.bound.URL, false) // grants the first secret until restart

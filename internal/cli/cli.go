@@ -49,7 +49,7 @@ type App struct {
 	Out         io.Writer                                                              // where command output goes
 	Err         io.Writer                                                              // where progress and diagnostics go
 	Interactive bool                                                                   // a terminal is attached: missing flags are asked for
-	Notify      func(text string) func()                                               // shows guidance until the returned function is called; nil uses Err
+	PromptTouch func(context.Context, string, context.CancelFunc) (func(), error)      // shows a cancellable touch prompt; nil uses Err
 }
 
 // Default wires the App to the terminal. CLAVIS_DB overrides the database path.
@@ -397,7 +397,7 @@ func (a App) Serve(ctx context.Context, listen string, lockAfter time.Duration) 
 	if lockAfter < 0 {
 		return errors.New("--lock-after must be zero or positive")
 	}
-	a.Notify = prompt.Notice
+	a.PromptTouch = prompt.Touch
 	a.Err = slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn).Writer()
 	p := &proxy.Proxy{Store: a.Store, LockAfter: lockAfter, Unlock: a.unlock, Approve: prompt.Approve, Providers: a.Providers}
 	slog.Info("Clavis "+a.Version+" listening", "addr", listen)
@@ -518,8 +518,16 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 			a.say("%s has no PIN: touch only will unlock it", slot.Label)
 		}
 		touchPrompt := slot.Label + ": touch your security key"
-		dismiss := a.notice(touchPrompt)
-		slot.Credential, err = fido2.Enroll(ctx, device.Path, pin)
+		touchCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		dismiss, err := a.touch(touchCtx, touchPrompt, cancel)
+		if err != nil {
+			return store.Slot{}, err
+		}
+		slot.Credential, err = fido2.Enroll(touchCtx, device.Path, pin)
+		if touchCtx.Err() != nil {
+			err = touchCtx.Err()
+		}
 		dismiss()
 		if err != nil {
 			return store.Slot{}, fmt.Errorf("enroll key: %w", err)
@@ -578,13 +586,21 @@ func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte, touch
 			}
 			defer clear(pin)
 		}
-		dismiss := a.notice(touchPrompt)
-		secret, err := fido2.HMACSecret(ctx, device, slot.Credential, slot.Salt, pin)
+		touchCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		dismiss, err := a.touch(touchCtx, touchPrompt, cancel)
+		if err != nil {
+			return nil, err
+		}
+		secret, err := fido2.HMACSecret(touchCtx, device, slot.Credential, slot.Salt, pin)
+		if touchCtx.Err() != nil {
+			err = touchCtx.Err()
+		}
 		dismiss()
+		defer clear(secret)
 		if err != nil {
 			return nil, fmt.Errorf("ask key: %w", err)
 		}
-		defer clear(secret)
 		return crypto.SubKey(secret, "dbek")
 	default:
 		return nil, fmt.Errorf("unknown backend %q", slot.Backend)
@@ -627,6 +643,9 @@ func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []
 			kek, err := a.wrappingKey(ctx, slot, nil, "Touch "+slot.Label+" to unlock the Clavis database")
 			if err != nil {
 				failure = fmt.Errorf("slot %d (%s): %w", slot.ID, slot.Label, err)
+				if errors.Is(err, context.Canceled) {
+					return store.Meta{}, nil, failure
+				}
 				continue
 			}
 			dbek, err := crypto.Open(kek, slot.WrappedDBEK, []byte(crypto.DBEKAAD))

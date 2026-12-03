@@ -262,6 +262,8 @@ func (p *Proxy) unlocked(ctx context.Context) error {
 		return err
 	}
 	slog.Info("Clavis database unlocked")
+	dismiss := prompt.Notice("Clavis database unlocked")
+	time.AfterFunc(10*time.Second, dismiss)
 	if p.LockAfter > 0 {
 		time.AfterFunc(p.LockAfter, func() {
 			p.Store.SetVault(nil)

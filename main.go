@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	ucli "github.com/urfave/cli/v3"
 
@@ -83,6 +84,7 @@ func command(app cli.App) *ucli.Command {
 					},
 					&ucli.DurationFlag{
 						Name:  "lock-after",
+						Value: 10 * time.Hour,
 						Usage: "Lock this long after each successful unlock (e.g. 5m, 0 disables)",
 					},
 				},

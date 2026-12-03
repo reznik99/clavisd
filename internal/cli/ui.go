@@ -76,13 +76,13 @@ func (a App) say(format string, args ...any) {
 	_, _ = fmt.Fprintf(a.Err, format+"\n", args...)
 }
 
-// notice shows text through Notify until dismissed, or prints it to Err when Notify is nil.
-func (a App) notice(text string) func() {
-	if a.Notify == nil {
+// touch shows a prompt until dismissed; terminal commands print the guidance instead.
+func (a App) touch(ctx context.Context, text string, cancel context.CancelFunc) (func(), error) {
+	if a.PromptTouch == nil {
 		a.say("%s", text)
-		return func() {}
+		return func() {}, nil
 	}
-	return a.Notify(text)
+	return a.PromptTouch(ctx, text, cancel)
 }
 
 func readLine(ctx context.Context, label string, isHidden bool) ([]byte, error) {

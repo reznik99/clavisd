@@ -2,8 +2,10 @@
 package prompt
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 )
 
 const (
@@ -34,6 +36,23 @@ type Request struct {
 func (r Request) message() string {
 	// A long path must not push the host line out of view.
 	return fmt.Sprintf("%s\n\nHost: %s\nRequest: %s %.200s", r.Question, r.Host, r.Method, r.Path)
+}
+
+// startTouch cancels the key operation when the dialog closes; the caller dismisses it when the key finishes.
+func startTouch(cmd *exec.Cmd, cancel context.CancelFunc) (func(), error) {
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("show touch prompt: %w", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		cancel()
+		close(done)
+	}()
+	return func() {
+		_ = cmd.Process.Kill()
+		<-done
+	}, nil
 }
 
 // environment is what the dialog tool runs with: the keep variables as clavisd has them, then extra. The rest

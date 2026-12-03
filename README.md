@@ -169,13 +169,19 @@ Clavis closes the listener and stops the paste prompt when either input complete
 
 `serve` starts locked and asks nothing until the first connection arrives. Then it unlocks through
 dialogs, trying the slots in order: security keys first, with a PIN prompt if the slot requires one and
-a touch notification, then the passphrase. A key that is not plugged in is skipped. The dialogs appear
+a touch prompt, then the passphrase. A key that is not plugged in is skipped. The dialogs appear
 whether `serve` runs as a service or from a terminal.
 
-With `clavisd serve --lock-after 5m`, each successful unlock starts a five-minute countdown.
-When it expires, Clavis locks the database and shows a desktop notification. The next HTTPS CONNECT prompts to unlock.
+Clavis locks automatically 10 hours after each successful unlock. Set `--lock-after 5m` for a shorter interval or `--lock-after 0` to disable it.
+Lock and unlock events show desktop notifications. The touch prompt closes when the key finishes; Cancel stops the unlock.
+After locking, the next HTTPS CONNECT prompts to unlock.
 Requests on an already-open tunnel can receive a locked error until then. “Allow for this session”
-grants survive an auto-lock and expire when the daemon restarts. The default for `--lock-after` is `0` (off).
+grants survive an auto-lock and expire when the daemon restarts.
+
+Before starting either service, set its executable path to your binary's absolute path:
+`ExecStart` on Linux, or the first `ProgramArguments` entry on macOS.
+Run `command -v clavisd` to find an installed binary.
+For a local build, use the full path to `dist/darwin/clavisd` or `dist/linux/clavisd`.
 
 - Linux: copy [contrib/clavisd.service](contrib/clavisd.service) to `~/.config/systemd/user/`, then
   `systemctl --user enable --now clavisd`.

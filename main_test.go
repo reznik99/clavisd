@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	ucli "github.com/urfave/cli/v3"
 
 	"github.com/reznik99/clavisd/internal/cli"
 )
@@ -55,6 +56,30 @@ func TestInvalidArgumentsFailBeforeOpeningDatabase(t *testing.T) {
 		t.Run(args, func(t *testing.T) {
 			if err := run(strings.Fields(args)); err == nil || strings.Contains(err.Error(), "open database") {
 				t.Fatalf("run(%q) = %v; want argument rejection before database access", args, err)
+			}
+		})
+	}
+}
+
+func TestServeLockDefaultAndOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		args string
+		want time.Duration
+	}{
+		{"", 10 * time.Hour},
+		{"--lock-after 0", 0},
+		{"--lock-after 5m", 5 * time.Minute},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			root := command(cli.App{})
+			root.Command("serve").Action = func(_ context.Context, cmd *ucli.Command) error {
+				if got := cmd.Duration("lock-after"); got != tc.want {
+					t.Errorf("lock-after = %s, want %s", got, tc.want)
+				}
+				return nil
+			}
+			if err := root.Run(t.Context(), append([]string{"clavisd", "serve"}, strings.Fields(tc.args)...)); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

@@ -852,9 +852,26 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 		return []byte("1234"), nil
 	}
 	app.ReadLine = pinOnly
+	var shown, dismissed int
+	app.PromptTouch = func(_ context.Context, _ string, cancel context.CancelFunc) (func(), error) {
+		shown++
+		return func() { dismissed++; cancel() }, nil
+	}
 	if err := app.unlock(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if shown != 1 || dismissed != 1 {
+		t.Fatalf("touch prompts: shown %d, dismissed %d", shown, dismissed)
+	}
+	st.SetVault(nil)
+	app.PromptTouch = func(_ context.Context, _ string, cancel context.CancelFunc) (func(), error) {
+		cancel()
+		return func() {}, nil
+	}
+	if err := app.unlock(ctx); !errors.Is(err, context.Canceled) || st.Vault() != nil {
+		t.Fatalf("cancelled touch must leave the database locked: %v", err)
+	}
+	app.PromptTouch = nil
 	if err := app.Enroll(ctx, "passphrase", false); err == nil || !strings.Contains(err.Error(), "exists already") {
 		t.Fatalf("second passphrase slot: %v", err)
 	}

@@ -35,6 +35,14 @@ func Password(label string) ([]byte, error) {
 	return bytes.TrimSuffix(out, []byte("\n")), nil
 }
 
+// Touch stays visible while the key waits; Cancel or timeout cancels the key operation.
+func Touch(ctx context.Context, text string, cancel context.CancelFunc) (func(), error) {
+	cmd := exec.CommandContext(ctx, "zenity", "--info", "--title=Clavis", "--text="+text,
+		"--no-markup", "--ok-label=Cancel", "--icon-name=dialog-password-symbolic", "--timeout="+timeoutSeconds)
+	cmd.Env = environment(zenityEnv, "NO_AT_BRIDGE=1", "GTK_A11Y=none")
+	return startTouch(cmd, cancel)
+}
+
 // Notice shows text as a notification, for a daemon with no terminal. A notification takes no focus, so a
 // keystroke meant for another window cannot close it. The returned function ends it.
 func Notice(text string) func() {

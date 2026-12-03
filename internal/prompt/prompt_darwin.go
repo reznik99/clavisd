@@ -59,6 +59,15 @@ func Password(label string) ([]byte, error) {
 	return bytes.TrimSuffix(out, []byte("\n")), nil
 }
 
+// Touch stays visible while the key waits; Cancel or timeout cancels the key operation.
+func Touch(ctx context.Context, text string, cancel context.CancelFunc) (func(), error) {
+	cmd := exec.CommandContext(ctx, "osascript", "-e", `on run argv
+	display dialog (item 1 of argv) with title "Clavis" buttons {"Cancel"} cancel button "Cancel" with icon POSIX file "`+lockIcon+`" giving up after `+timeoutSeconds+`
+end run`, text)
+	cmd.Env = environment(osascriptEnv)
+	return startTouch(cmd, cancel)
+}
+
 // Notice shows text as a notification, for a daemon with no terminal. It goes away by itself, so the
 // returned function has nothing to do.
 func Notice(text string) func() {

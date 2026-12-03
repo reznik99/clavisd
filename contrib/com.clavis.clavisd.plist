@@ -7,7 +7,8 @@
 	<string>com.clavis.clavisd</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/local/bin/clavisd</string>
+		<!-- Replace with the absolute path to your clavisd binary. -->
+		<string>/absolute/path/to/clavisd</string>
 		<string>serve</string>
 		<string>--listen</string>
 		<string>127.0.0.1:8177</string>
