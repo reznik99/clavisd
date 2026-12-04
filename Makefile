@@ -52,16 +52,13 @@ release-%:
 	@mkdir -p $(DIST)/release
 	GOOS=$(word 1,$(subst -, ,$*)) GOARCH=$(word 2,$(subst -, ,$*)) $(GOBUILD) -o $(DIST)/release/clavisd-$* .
 
-# sign makes dist/release identical to the release page: the binaries from make release, the checksums CI
-# published, and a signature over them. The published list must verify the local binaries, so a build that
-# differs from the tag cannot be signed. Needs no Go: build in the sandbox, sign on the host with the key.
-# Upload checksums.txt.asc by hand. TAG defaults to the newest tag on HEAD.
-RELEASES := https://github.com/reznik99/clavisd/releases
+# sign checks the local binaries against the checksums that CI attached, then signs them and uploads the signature.
+# It works on a draft release. TAG defaults to the newest tag on HEAD.
 TAG ?= $(shell git describe --tags --abbrev=0)
 SHA256 := $(shell command -v sha256sum || echo shasum -a 256)
 
 sign:
-	curl -fsSL -o $(DIST)/release/checksums.txt $(RELEASES)/download/$(TAG)/checksums.txt
+	gh release download $(TAG) --pattern checksums.txt --dir $(DIST)/release --clobber
 	cd $(DIST)/release && $(SHA256) -c checksums.txt
 	cd $(DIST)/release && KEY=$$(git config user.signingkey); gpg --detach-sign --armor --yes $${KEY:+-u "$$KEY"} checksums.txt
-	@echo "upload $(DIST)/release/checksums.txt.asc to $(RELEASES)/tag/$(TAG)"
+	gh release upload $(TAG) $(DIST)/release/checksums.txt.asc --clobber
