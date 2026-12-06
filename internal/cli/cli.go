@@ -85,6 +85,7 @@ func (a App) Init(ctx context.Context, backend string) error {
 	if err != nil {
 		return err
 	}
+	defer keyVault.Lock()
 	slot, err := a.newSlot(ctx, backend, false, &keyVault, nil)
 	if err != nil {
 		return err

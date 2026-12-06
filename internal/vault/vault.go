@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 
 	"github.com/reznik99/clavisd/internal/crypto"
 )
@@ -18,27 +17,26 @@ var (
 
 // Vault owns the unlocked database keys. Its zero value is locked.
 type Vault struct {
-	active    atomic.Pointer[keys]
-	refreshMu sync.Mutex
-}
-
-type keys struct {
-	dbek     []byte
-	auditKey []byte
-	ca       *crypto.CA
+	refreshMu sync.Mutex   // Serializes OAuth refreshes, including the token save.
+	keysMu    sync.RWMutex // Allows concurrent key use and exclusive key replacement or wiping.
+	dbek      []byte       // Encrypts stored secrets and the CA private key.
+	auditKey  []byte       // Authenticates each audit entry and links it to the previous entry.
+	ca        *crypto.CA   // Signs and caches host certificates for the proxy.
 }
 
 // Create generates the DBEK and returns the CA certificate and sealed CA key for storage.
-func (vault *Vault) Create() ([]byte, []byte, error) {
+func (vault *Vault) Create() (caCert, sealedCAKey []byte, err error) {
 	dbek, err := crypto.RandomBytes(crypto.KeySize)
 	if err != nil {
 		return nil, nil, fmt.Errorf("generate DBEK: %w", err)
 	}
+	defer wipeKeyOnError(dbek, &err)
 	caCert, caPrivateKey, err := crypto.GenerateCA()
 	if err != nil {
 		return nil, nil, fmt.Errorf("generate CA: %w", err)
 	}
-	sealedCAKey, err := crypto.Seal(dbek, caPrivateKey, []byte(crypto.CAKeyAAD))
+	defer clear(caPrivateKey)
+	sealedCAKey, err = crypto.Seal(dbek, caPrivateKey, []byte(crypto.CAKeyAAD))
 	if err != nil {
 		return nil, nil, fmt.Errorf("seal CA key: %w", err)
 	}
@@ -46,14 +44,19 @@ func (vault *Vault) Create() ([]byte, []byte, error) {
 }
 
 // Unlocked reports whether the vault has loaded the database keys.
-func (vault *Vault) Unlocked() bool { return vault.active.Load() != nil }
+func (vault *Vault) Unlocked() bool {
+	vault.keysMu.RLock()
+	defer vault.keysMu.RUnlock()
+	return vault.dbek != nil
+}
 
 // Unlock opens the database keys with an enrolled slot.
-func (vault *Vault) Unlock(wrappingKey, wrappedDBEK, caCert, sealedCAKey []byte) error {
+func (vault *Vault) Unlock(wrappingKey, wrappedDBEK, caCert, sealedCAKey []byte) (err error) {
 	dbek, err := crypto.Open(wrappingKey, wrappedDBEK, []byte(crypto.DBEKAAD))
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUnwrapDBEK, err)
 	}
+	defer wipeKeyOnError(dbek, &err)
 	caPrivateKey, err := crypto.Open(dbek, sealedCAKey, []byte(crypto.CAKeyAAD))
 	if err != nil {
 		return err
@@ -62,11 +65,11 @@ func (vault *Vault) Unlock(wrappingKey, wrappedDBEK, caCert, sealedCAKey []byte)
 	return vault.open(dbek, caCert, caPrivateKey)
 }
 
-// Lock waits for an active refresh to finish before dropping the database keys.
+// Lock waits for any active OAuth refresh and key use to finish, then wipes the DBEK and audit key.
 func (vault *Vault) Lock() {
 	vault.refreshMu.Lock()
 	defer vault.refreshMu.Unlock()
-	vault.active.Store(nil)
+	vault.replaceKeys(nil, nil, nil)
 }
 
 // BeginRefresh reserves the vault for one token refresh. Defer EndRefresh after this call.
@@ -74,6 +77,12 @@ func (vault *Vault) BeginRefresh() { vault.refreshMu.Lock() }
 
 // EndRefresh lets the vault lock or another refresh start.
 func (vault *Vault) EndRefresh() { vault.refreshMu.Unlock() }
+
+func wipeKeyOnError(dbek []byte, err *error) {
+	if *err != nil {
+		clear(dbek)
+	}
+}
 
 func (vault *Vault) open(dbek, caCert, caPrivateKey []byte) error {
 	ca, err := crypto.ParseCA(caCert, caPrivateKey)
@@ -84,51 +93,67 @@ func (vault *Vault) open(dbek, caCert, caPrivateKey []byte) error {
 	if err != nil {
 		return err
 	}
-	vault.active.Store(&keys{dbek: dbek, auditKey: auditKey, ca: ca})
+	vault.replaceKeys(dbek, auditKey, ca)
 	return nil
+}
+
+// replaceKeys wipes the previous buffers before releasing them.
+func (vault *Vault) replaceKeys(dbek, auditKey []byte, ca *crypto.CA) {
+	vault.keysMu.Lock()
+	defer vault.keysMu.Unlock()
+	clear(vault.dbek)
+	clear(vault.auditKey)
+	vault.dbek = dbek
+	vault.auditKey = auditKey
+	vault.ca = ca
 }
 
 // WrapDBEK encrypts the database key with the new slot's wrapping key.
 func (vault *Vault) WrapDBEK(wrappingKey []byte) ([]byte, error) {
-	activeKeys := vault.active.Load()
-	if activeKeys == nil {
+	vault.keysMu.RLock()
+	defer vault.keysMu.RUnlock()
+	if vault.dbek == nil {
 		return nil, ErrLocked
 	}
-	return crypto.Seal(wrappingKey, activeKeys.dbek, []byte(crypto.DBEKAAD))
+	return crypto.Seal(wrappingKey, vault.dbek, []byte(crypto.DBEKAAD))
 }
 
 // EncryptSecret encrypts the value with the DBEK and binds it to the supplied associated data.
 func (vault *Vault) EncryptSecret(value, aad []byte) ([]byte, error) {
-	activeKeys := vault.active.Load()
-	if activeKeys == nil {
+	vault.keysMu.RLock()
+	defer vault.keysMu.RUnlock()
+	if vault.dbek == nil {
 		return nil, ErrLocked
 	}
-	return crypto.Seal(activeKeys.dbek, value, aad)
+	return crypto.Seal(vault.dbek, value, aad)
 }
 
 // DecryptSecret opens a secret using the same associated data supplied at encryption.
 func (vault *Vault) DecryptSecret(sealed, aad []byte) ([]byte, error) {
-	activeKeys := vault.active.Load()
-	if activeKeys == nil {
+	vault.keysMu.RLock()
+	defer vault.keysMu.RUnlock()
+	if vault.dbek == nil {
 		return nil, ErrLocked
 	}
-	return crypto.Open(activeKeys.dbek, sealed, aad)
+	return crypto.Open(vault.dbek, sealed, aad)
 }
 
 // SignCertificate returns the host's cached TLS certificate or signs one with the Clavis CA.
 func (vault *Vault) SignCertificate(host string) (*tls.Certificate, error) {
-	activeKeys := vault.active.Load()
-	if activeKeys == nil {
+	vault.keysMu.RLock()
+	defer vault.keysMu.RUnlock()
+	if vault.dbek == nil {
 		return nil, ErrLocked
 	}
-	return crypto.IssueCertificate(activeKeys.ca, host)
+	return crypto.IssueCertificate(vault.ca, host)
 }
 
 // SignAuditLog computes the MAC that links the entry to the previous audit record.
 func (vault *Vault) SignAuditLog(previousMAC, entry []byte) ([]byte, error) {
-	activeKeys := vault.active.Load()
-	if activeKeys == nil {
+	vault.keysMu.RLock()
+	defer vault.keysMu.RUnlock()
+	if vault.dbek == nil {
 		return nil, ErrLocked
 	}
-	return crypto.ChainMAC(activeKeys.auditKey, previousMAC, entry), nil
+	return crypto.ChainMAC(vault.auditKey, previousMAC, entry), nil
 }
