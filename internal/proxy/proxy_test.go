@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/reznik99/clavisd/internal/crypto"
 	"github.com/reznik99/clavisd/internal/prompt"
 	"github.com/reznik99/clavisd/internal/store"
 	"github.com/reznik99/clavisd/internal/vault"
@@ -60,6 +59,7 @@ func (u *upstream) received() []string {
 
 // fixture is a running proxy with one secret, and a client that goes through it.
 type fixture struct {
+	unlock func(*store.Store) error
 	proxy  *Proxy         // the proxy under test
 	dbPath string         // database file of the proxy
 	client *http.Client   // sends requests through the proxy and trusts its CA
@@ -75,18 +75,20 @@ func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 	ctx := t.Context()
 	f := &fixture{bound: newUpstream(t)}
 
-	certPEM, keyPEM, err := crypto.GenerateCA()
+	var keyVault vault.Vault
+	caCert, sealedCAKey, err := keyVault.Create()
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := make([]byte, crypto.KeySize)
-	sealed, err := crypto.Seal(key, keyPEM, []byte(crypto.CAKeyAAD))
+	wrappingKey := make([]byte, 32)
+	wrappedDBEK, err := keyVault.WrapDBEK(wrappingKey)
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.unlock = func(st *store.Store) error { return st.Vault.Unlock(wrappingKey, wrappedDBEK, caCert, sealedCAKey) }
 	f.dbPath = filepath.Join(t.TempDir(), "clavis.db")
-	if err := store.Create(ctx, f.dbPath, store.Meta{CACert: certPEM, CAKey: sealed}, store.Slot{
-		Backend: store.BackendPassphrase, Label: "passphrase", Salt: []byte("salt"), WrappedDBEK: []byte("dbek"),
+	if err := store.Create(ctx, f.dbPath, store.Meta{CACert: caCert, CAKey: sealedCAKey}, store.Slot{
+		Backend: store.BackendPassphrase, Label: "passphrase", Salt: []byte("salt"), WrappedDBEK: wrappedDBEK,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -94,11 +96,9 @@ func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, err := vault.Open(key, certPEM, sealed)
-	if err != nil {
+	if err := f.unlock(st); err != nil {
 		t.Fatal(err)
 	}
-	st.SetVault(v)
 	boundHost := f.bound.Listener.Addr().String()
 	if f.stub, err = st.AddSecret(ctx, store.KindStatic, "github", []string{boundHost}, []byte(realToken)); err != nil {
 		t.Fatal(err)
@@ -119,7 +119,7 @@ func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 		}
 	})
 	f.roots = x509.NewCertPool()
-	f.roots.AppendCertsFromPEM(certPEM)
+	f.roots.AppendCertsFromPEM(caCert)
 	f.serve(t)
 	return f
 }
@@ -224,14 +224,12 @@ func TestAutoLockNotifiesAndKeepsSessionGrants(t *testing.T) {
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	f := newFixture(t, prompt.AllowSession)
-	v := f.proxy.Store.Vault()
-	f.proxy.Store.SetVault(nil)
+	f.proxy.Store.Vault.Lock()
 	f.proxy.LockAfter = time.Second
 	var unlocks int
 	f.proxy.Unlock = func(context.Context) error {
 		unlocks++
-		f.proxy.Store.SetVault(v)
-		return nil
+		return f.unlock(f.proxy.Store)
 	}
 	for range 2 {
 		if status := f.get(t, f.bound.URL, false); status != http.StatusOK {
@@ -242,7 +240,7 @@ func TestAutoLockNotifiesAndKeepsSessionGrants(t *testing.T) {
 	for {
 		output, _ := os.ReadFile(events)
 		if strings.Contains(string(output), "Clavis database locked") {
-			if f.proxy.Store.Vault() != nil || strings.Count(string(output), "Clavis database unlocked") != 1 {
+			if f.proxy.Store.Vault.Unlocked() || strings.Count(string(output), "Clavis database unlocked") != 1 {
 				t.Fatalf("expected one unlock notification followed by a lock: %s", output)
 			}
 			break

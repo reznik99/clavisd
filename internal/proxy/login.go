@@ -13,7 +13,6 @@ import (
 
 	"github.com/reznik99/clavisd/internal/oauth"
 	"github.com/reznik99/clavisd/internal/store"
-	"github.com/reznik99/clavisd/internal/vault"
 )
 
 const (
@@ -66,7 +65,7 @@ func (p *Proxy) interceptTokenRefresh(req *http.Request) ([]byte, error) {
 
 // getValidLogin returns the login of an OAuth secret, refreshed first if its access token is about to expire.
 func (p *Proxy) getValidLogin(ctx context.Context, sec store.Secret) (oauth.Login, error) {
-	login, err := decryptLogin(sec, p.Store.Vault())
+	login, err := p.decryptLogin(sec)
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("read login: %w", err)
 	}
@@ -90,8 +89,8 @@ func needsRefresh(login oauth.Login) bool {
 }
 
 // decryptLogin decrypts the login that an OAuth secret holds.
-func decryptLogin(sec store.Secret, v *vault.Vault) (oauth.Login, error) {
-	value, err := sec.Decrypt(v)
+func (p *Proxy) decryptLogin(sec store.Secret) (oauth.Login, error) {
+	value, err := p.Store.Decrypt(sec)
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("decrypt login: %w", err)
 	}
@@ -105,15 +104,13 @@ func decryptLogin(sec store.Secret, v *vault.Vault) (oauth.Login, error) {
 // refreshLogin gets a new access token from the provider and stores the new login.
 func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, error) {
 	// One at a time: a second refresh with the same refresh token would fail.
-	p.refreshMu.Lock()
-	defer p.refreshMu.Unlock()
+	p.Store.Vault.BeginRefresh()
+	defer p.Store.Vault.EndRefresh()
 	sec, err := p.Store.GetSecretByName(ctx, name)
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("load login: %w", err)
 	}
-	// Keep the vault that opened the login so a lock during refresh cannot discard the rotated token.
-	v := p.Store.Vault()
-	login, err := decryptLogin(sec, v)
+	login, err := p.decryptLogin(sec)
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("read login: %w", err)
 	}
@@ -145,7 +142,7 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("encode login: %w", err)
 	}
-	if _, err := p.Store.UpdateOAuth(ctx, sec, value, v); err != nil {
+	if _, err := p.Store.UpdateOAuth(ctx, sec, value); err != nil {
 		return oauth.Login{}, fmt.Errorf("store login: %w", err)
 	}
 	slog.Info("Login refreshed", "login", name, "expires", login.ExpiresAt.Format(time.RFC3339))

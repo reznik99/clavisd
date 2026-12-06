@@ -30,7 +30,6 @@ import (
 	"github.com/reznik99/clavisd/internal/prompt"
 	"github.com/reznik99/clavisd/internal/proxy"
 	"github.com/reznik99/clavisd/internal/store"
-	"github.com/reznik99/clavisd/internal/vault"
 )
 
 func TestSecretLifecycle(t *testing.T) {
@@ -344,7 +343,7 @@ func testMCPLogin(t *testing.T, input string) {
 			t.Fatal("repeated login changed the stub")
 		}
 		originalStub = sec.Stub
-		sealedValue, err := sec.Decrypt(st.Vault())
+		sealedValue, err := st.Decrypt(sec)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -518,7 +517,7 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 				if err != nil || sec.Kind != store.KindOAuth || !strings.Contains(out.String(), sec.Stub) || strings.Contains(out.String(), "real-") {
 					t.Fatalf("login did not store credentials and print only stubs: %v", err)
 				}
-				value, err := sec.Decrypt(st.Vault())
+				value, err := st.Decrypt(sec)
 				if err != nil || !bytes.Contains(value, []byte("real-access")) || !bytes.Contains(value, []byte(idToken)) {
 					t.Fatalf("stored login = %s, %v", value, err)
 				}
@@ -734,11 +733,9 @@ func TestListAuditAndVerifyAudit(t *testing.T) {
 	}
 	out.Reset()
 	// A key that did not write the chain stands in for a changed entry.
-	v, err := vault.Open(make([]byte, 32), nil, nil)
-	if err != nil {
+	if _, _, err := st.Vault.Create(); err != nil {
 		t.Fatal(err)
 	}
-	st.SetVault(v)
 	if err := st.AppendAudit(ctx, store.AuditEntry{Secret: "forged"}); err != nil {
 		t.Fatal(err)
 	}
@@ -869,7 +866,7 @@ func TestConnectWaitsForAnEnrolledKey(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			st.SetVault(nil)
+			st.Vault.Lock()
 			token, err := exec.LookPath("fido2-token")
 			if err != nil {
 				t.Fatal(err)
@@ -992,8 +989,8 @@ fi
 			}
 			defer func() { _ = response.Body.Close() }()
 			<-done
-			if response.StatusCode != tt.wantStatus || (st.Vault() != nil) != (tt.wantStatus == 200) || strings.Join(events, ",") != tt.wantEvents {
-				t.Fatalf("status=%d, unlocked=%v, events=%v", response.StatusCode, st.Vault() != nil, events)
+			if response.StatusCode != tt.wantStatus || st.Vault.Unlocked() != (tt.wantStatus == 200) || strings.Join(events, ",") != tt.wantEvents {
+				t.Fatalf("status=%d, unlocked=%v, events=%v", response.StatusCode, st.Vault.Unlocked(), events)
 			}
 			if tt.name == "unrelated key" || tt.name == "reused device path" {
 				calls, err := os.ReadFile(probes)
@@ -1062,12 +1059,12 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	if shown != 1 || dismissed != 1 {
 		t.Fatalf("touch prompts: shown %d, dismissed %d", shown, dismissed)
 	}
-	st.SetVault(nil)
+	st.Vault.Lock()
 	app.PromptKey = func(_ context.Context, _ string, _ bool, cancel context.CancelCauseFunc) (func(), error) {
 		cancel(nil)
 		return func() {}, nil
 	}
-	if err := app.unlock(ctx); !errors.Is(err, context.Canceled) || st.Vault() != nil {
+	if err := app.unlock(ctx); !errors.Is(err, context.Canceled) || st.Vault.Unlocked() {
 		t.Fatalf("cancelled touch must leave the database locked: %v", err)
 	}
 	app.PromptKey = nil

@@ -49,7 +49,6 @@ type Proxy struct {
 	grants    sync.Map                  // secrets approved until restart, by name
 	buffered  atomic.Int64              // bytes of request bodies in memory, within maxBufferedTotal
 	dialogMu  sync.Mutex                // one dialog at a time
-	refreshMu sync.Mutex                // one token refresh at a time
 	unlockMu  sync.Mutex                // one unlock at a time
 
 	Unlock  func(context.Context) error                                    // Unlock opens the store's vault on the first connection.
@@ -203,7 +202,7 @@ func (p *Proxy) handleRequest(req *http.Request) (release func(), err error) {
 // getSecretValue returns what goes in place of a stub: the value of a static secret, or the access token of a login.
 func (p *Proxy) getSecretValue(ctx context.Context, sec store.Secret) (string, error) {
 	if sec.Kind != store.KindOAuth {
-		value, err := sec.Decrypt(p.Store.Vault())
+		value, err := p.Store.Decrypt(sec)
 		if err != nil {
 			return "", fmt.Errorf("read secret: %w", err)
 		}
@@ -235,11 +234,7 @@ func (p *Proxy) tlsConfig(host string) (*tls.Config, error) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	v := p.Store.Vault()
-	if v == nil {
-		return nil, errors.New("database locked")
-	}
-	cert, err := v.SignCertficate(host)
+	cert, err := p.Store.Vault.SignCertificate(host)
 	if err != nil {
 		return nil, fmt.Errorf("sign certificate for %s: %w", host, err)
 	}
@@ -255,7 +250,7 @@ func (p *Proxy) tlsConfig(host string) (*tls.Config, error) {
 func (p *Proxy) unlocked(ctx context.Context) error {
 	p.unlockMu.Lock()
 	defer p.unlockMu.Unlock()
-	if p.Store.Vault() != nil {
+	if p.Store.Vault.Unlocked() {
 		return nil
 	}
 	if err := p.Unlock(context.WithoutCancel(ctx)); err != nil {
@@ -266,7 +261,7 @@ func (p *Proxy) unlocked(ctx context.Context) error {
 	time.AfterFunc(10*time.Second, dismiss)
 	if p.LockAfter > 0 {
 		time.AfterFunc(p.LockAfter, func() {
-			p.Store.SetVault(nil)
+			p.Store.Vault.Lock()
 			slog.Info("Clavis database locked")
 			dismiss := prompt.Notice("Clavis database locked")
 			time.AfterFunc(10*time.Second, dismiss)

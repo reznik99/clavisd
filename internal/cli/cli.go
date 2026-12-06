@@ -80,27 +80,16 @@ func (a App) Init(ctx context.Context, backend string) error {
 	if _, err := os.Stat(a.DBPath); err == nil {
 		return fmt.Errorf("database %s already exists", a.DBPath)
 	}
-	dbek, err := crypto.RandomBytes(crypto.KeySize)
-	if err != nil {
-		return fmt.Errorf("generate DBEK: %w", err)
-	}
-	slot, err := a.newSlot(ctx, backend, false, dbek, nil)
+	var keyVault vault.Vault
+	caCert, sealedCAKey, err := keyVault.Create()
 	if err != nil {
 		return err
 	}
-	caCert, caKey, err := crypto.GenerateCA()
-	if err != nil {
-		return fmt.Errorf("generate CA: %w", err)
-	}
-	v, err := vault.Open(dbek, nil, nil)
+	slot, err := a.newSlot(ctx, backend, false, &keyVault, nil)
 	if err != nil {
 		return err
 	}
-	sealedKey, err := v.EncryptSecret(caKey, []byte(crypto.CAKeyAAD))
-	if err != nil {
-		return fmt.Errorf("seal CA key: %w", err)
-	}
-	if err := store.Create(ctx, a.DBPath, store.Meta{CACert: caCert, CAKey: sealedKey}, slot); err != nil {
+	if err := store.Create(ctx, a.DBPath, store.Meta{CACert: caCert, CAKey: sealedCAKey}, slot); err != nil {
 		return fmt.Errorf("create database: %w", err)
 	}
 	return nil
@@ -112,11 +101,10 @@ func (a App) Enroll(ctx context.Context, backend string, generate bool) error {
 	if err != nil {
 		return fmt.Errorf("load slots: %w", err)
 	}
-	_, dbek, err := a.unlockWith(ctx, slots)
-	if err != nil {
+	if err := a.unlockWith(ctx, slots); err != nil {
 		return err
 	}
-	slot, err := a.newSlot(ctx, backend, generate, dbek, slots)
+	slot, err := a.newSlot(ctx, backend, generate, &a.Store.Vault, slots)
 	if err != nil {
 		return err
 	}
@@ -175,7 +163,7 @@ func (a App) Revoke(ctx context.Context, id int64) error {
 	if len(others) == 0 {
 		return errors.New("the last slot cannot be revoked")
 	}
-	if _, _, err := a.unlockWith(ctx, others); err != nil {
+	if err := a.unlockWith(ctx, others); err != nil {
 		return err
 	}
 	if err := a.Store.DeleteSlot(ctx, id); err != nil {
@@ -445,7 +433,7 @@ func (a App) VerifyAudit(ctx context.Context) error {
 
 // newSlot wraps dbek under a new factor of the given backend, asked from the user or enrolled on a key.
 // generate makes the passphrase instead of asking for it, and prints it once.
-func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []byte, existing []store.Slot) (store.Slot, error) {
+func (a App) newSlot(ctx context.Context, backend string, generate bool, keyVault *vault.Vault, existing []store.Slot) (store.Slot, error) {
 	if backend == "" {
 		choice, err := a.choose(ctx, "What wraps the DBEK?", []string{"a passphrase", "a FIDO2 security key"})
 		if err != nil {
@@ -549,7 +537,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		return store.Slot{}, fmt.Errorf("unknown backend %q (valid: %s, %s)", backend, store.BackendPassphrase, store.BackendFIDO2)
 	}
 	defer clear(kek)
-	if slot.WrappedDBEK, err = crypto.Seal(kek, dbek, []byte(crypto.DBEKAAD)); err != nil {
+	if slot.WrappedDBEK, err = keyVault.WrapDBEK(kek); err != nil {
 		return store.Slot{}, fmt.Errorf("wrap DBEK: %w", err)
 	}
 	return slot, nil
@@ -617,27 +605,18 @@ func (a App) unlock(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load slots: %w", err)
 	}
-	meta, dbek, err := a.unlockWith(ctx, slots)
-	if err != nil {
-		return err
-	}
-	v, err := vault.Open(dbek, meta.CACert, meta.CAKey)
-	if err != nil {
-		return err
-	}
-	a.Store.SetVault(v)
-	return nil
+	return a.unlockWith(ctx, slots)
 }
 
 // unlockWith tries security key candidates before a passphrase.
-func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []byte, error) {
+func (a App) unlockWith(ctx context.Context, slots []store.Slot) error {
 	meta, err := a.Store.GetMeta(ctx)
 	if err != nil {
-		return store.Meta{}, nil, fmt.Errorf("load meta: %w", err)
+		return fmt.Errorf("load meta: %w", err)
 	}
 	unlockCandidates, err := a.waitForSecurityKey(ctx, slots)
 	if err != nil {
-		return store.Meta{}, nil, fmt.Errorf("find security key: %w", err)
+		return fmt.Errorf("find security key: %w", err)
 	}
 	var failure error
 	for _, backend := range []store.Backend{store.BackendFIDO2, store.BackendPassphrase} {
@@ -656,23 +635,23 @@ func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []
 			if err != nil {
 				failure = fmt.Errorf("slot %d (%s): %w", slot.ID, slot.Label, err)
 				if errors.Is(err, context.Canceled) {
-					return store.Meta{}, nil, failure
+					return failure
 				}
 				continue
 			}
-			dbek, err := crypto.Open(kek, slot.WrappedDBEK, []byte(crypto.DBEKAAD))
+			err = a.Store.Vault.Unlock(kek, slot.WrappedDBEK, meta.CACert, meta.CAKey)
 			clear(kek)
-			if err != nil {
-				failure = fmt.Errorf("slot %d (%s): wrong passphrase or key: %w", slot.ID, slot.Label, err)
+			if errors.Is(err, vault.ErrUnwrapDBEK) {
+				failure = fmt.Errorf("slot %d (%s): %w", slot.ID, slot.Label, err)
 				continue
 			}
-			return meta, dbek, nil
+			return err
 		}
 	}
 	if failure == nil {
 		failure = errors.New("no slots available to unlock the database")
 	}
-	return store.Meta{}, nil, failure
+	return failure
 }
 
 // waitForSecurityKey waits for a FIDO2 security key candidate, or returns nil to use a passphrase.

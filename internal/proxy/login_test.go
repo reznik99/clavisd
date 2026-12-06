@@ -85,7 +85,7 @@ func TestExpiredLoginIsRefreshedOnce(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				login, err = decryptLogin(sec, f.proxy.Store.Vault())
+				login, err = f.proxy.decryptLogin(sec)
 				if err != nil || login.RefreshToken != "refresh-2" || login.IDToken != "id-2" || time.Until(login.ExpiresAt) < 50*time.Minute {
 					t.Fatalf("stored login = %+v, %v", login, err)
 				}
@@ -96,6 +96,7 @@ func TestExpiredLoginIsRefreshedOnce(t *testing.T) {
 
 func TestMCPRefreshAfterRestart(t *testing.T) {
 	f := newFixture(t, prompt.AllowSession)
+	locked := make(chan struct{}, 1)
 	var refreshes atomic.Int64
 	provider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := refreshes.Add(1)
@@ -109,7 +110,17 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 		if r.PostForm.Get("grant_type") != "refresh_token" || r.PostForm.Get("refresh_token") != wantRefresh || r.PostForm.Get("client_id") != "registered-client" {
 			t.Errorf("refresh form = %v", r.PostForm)
 		}
-		f.proxy.Store.SetVault(nil) // auto-lock while the provider is rotating the token
+		go func() {
+			f.proxy.Store.Vault.Lock()
+			locked <- struct{}{}
+		}()
+		select {
+		case <-locked:
+			t.Error("vault locked before the provider returned the rotated token")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if _, err := io.WriteString(w, `{"access_token":"new-mcp-access","refresh_token":"refresh-2","expires_in":3600}`); err != nil {
 			t.Error(err)
@@ -127,7 +138,6 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	originalStub := f.stub
-	v := f.proxy.Store.Vault()
 	if err := f.proxy.Store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -141,22 +151,31 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 		}
 	})
 	// No provider registry and no retained refresh state survive the restart.
-	reopened.SetVault(v)
+	if err := f.unlock(reopened); err != nil {
+		t.Fatal(err)
+	}
 	f.proxy = &Proxy{Store: reopened, Approve: f.proxy.Approve, Transport: f.proxy.Transport}
 	f.serve(t)
 	for range 2 {
 		if status := f.get(t, f.bound.URL+"/mcp", false); status != http.StatusOK {
 			t.Fatalf("status = %d", status)
 		}
-		if reopened.Vault() != nil {
-			t.Fatal("refresh reopened the vault")
+		select {
+		case <-locked:
+			if reopened.Vault.Unlocked() {
+				t.Fatal("vault is still unlocked after auto-lock")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("vault did not lock after refresh")
 		}
-		reopened.SetVault(v)
+		if err := f.unlock(reopened); err != nil {
+			t.Fatal(err)
+		}
 		sec, err := reopened.GetSecretByName(t.Context(), "mcp")
 		if err != nil || sec.Stub != originalStub {
 			t.Fatalf("secret = %+v, %v", sec, err)
 		}
-		stored, err := decryptLogin(sec, reopened.Vault())
+		stored, err := f.proxy.decryptLogin(sec)
 		if err != nil || stored.MCP == nil || stored.MCP.Endpoint.TokenURL != provider.URL || stored.RefreshToken != "refresh-2" {
 			t.Fatalf("stored login = %+v, %v", stored, err)
 		}

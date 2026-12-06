@@ -4,14 +4,9 @@ import (
 	"net/url"
 	"path/filepath"
 	"testing"
-
-	"github.com/reznik99/clavisd/internal/vault"
 )
 
 var (
-	// testKey stands in for the unwrapped DBEK.
-	testKey = make([]byte, 32)
-
 	// testMeta and testSlot have placeholder bytes: no test here decrypts them.
 	testMeta = Meta{CACert: []byte("cert"), CAKey: []byte("key")}
 	testSlot = Slot{Backend: BackendPassphrase, Label: "passphrase", Salt: []byte("salt"), WrappedDBEK: []byte("dbek")}
@@ -33,11 +28,9 @@ func newStore(t *testing.T) *Store {
 			t.Error(err)
 		}
 	})
-	v, err := vault.Open(testKey, nil, nil)
-	if err != nil {
+	if _, _, err := s.Vault.Create(); err != nil {
 		t.Fatal(err)
 	}
-	s.SetVault(v)
 	return s
 }
 
@@ -74,12 +67,12 @@ func TestSecretDoesNotDecryptAfterItsHostsAreEdited(t *testing.T) {
 	if _, err := s.AddSecret(t.Context(), KindStatic, "github", []string{"api.github.com"}, []byte("token")); err != nil {
 		t.Fatal(err)
 	}
-	value, err := onlySecret(t, s).Decrypt(s.Vault())
+	value, err := s.Decrypt(onlySecret(t, s))
 	if err != nil || string(value) != "token" {
 		t.Fatalf("Decrypt = %q, %v", value, err)
 	}
 	exec(t, s, `UPDATE secrets SET hosts = 'evil.example'`)
-	if _, err := onlySecret(t, s).Decrypt(s.Vault()); err == nil {
+	if _, err := s.Decrypt(onlySecret(t, s)); err == nil {
 		t.Fatal("Decrypt succeeded after the host list was edited")
 	}
 }
@@ -138,7 +131,7 @@ func TestNewLoginKeepsTheStubAndTakesTheNewHosts(t *testing.T) {
 		t.Fatalf("second AddSecretOAuth = %q, %v; want the first stub %q", second, err, first)
 	}
 	sec := onlySecret(t, s)
-	value, err := sec.Decrypt(s.Vault())
+	value, err := s.Decrypt(sec)
 	if err != nil || string(value) != "new" || sec.Hosts[0] != "api2.acme.test" || sec.Kind != KindOAuth {
 		t.Fatalf("secret = %q for %v, kind %s, %v", value, sec.Hosts, sec.Kind, err)
 	}
@@ -153,7 +146,7 @@ func TestLoginNeverReplacesAnImportedSecret(t *testing.T) {
 	if _, err := s.AddSecretOAuth(ctx, "github", []string{"api.github.com"}, []byte("token")); err == nil {
 		t.Fatal("AddSecretOAuth replaced an imported secret")
 	}
-	value, err := onlySecret(t, s).Decrypt(s.Vault())
+	value, err := s.Decrypt(onlySecret(t, s))
 	if err != nil || string(value) != "api-key" {
 		t.Fatalf("imported secret = %q, %v", value, err)
 	}
