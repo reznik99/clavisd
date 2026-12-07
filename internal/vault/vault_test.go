@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/reznik99/clavisd/internal/crypto"
 )
@@ -61,4 +63,49 @@ func TestLockWipesDatabaseAndAuditKeys(t *testing.T) {
 	if _, err := keyVault.EncryptSecret([]byte("test"), nil); !errors.Is(err, ErrLocked) {
 		t.Fatalf("encrypt after lock: got %v, want ErrLocked", err)
 	}
+}
+
+func TestOverdueKeyUseWipesBeforeTimerFires(t *testing.T) {
+	var keyVault Vault
+	if _, _, err := keyVault.Create(); err != nil {
+		t.Fatal(err)
+	}
+	locked := make(chan struct{})
+	keyVault.LockAfter(time.Hour, func() { close(locked) })
+	dbek, auditKey := keyVault.dbek, keyVault.auditKey
+	// Model a machine waking after expiry while the original timer still has an hour left.
+	keyVault.deadline = time.Now().Round(0).Add(-time.Hour)
+	if _, err := keyVault.EncryptSecret([]byte("first request after wake"), nil); !errors.Is(err, ErrLocked) {
+		t.Fatalf("got %v, want ErrLocked", err)
+	}
+	select {
+	case <-locked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("overdue key use did not trigger the wipe")
+	}
+	zeros := make([]byte, crypto.KeySize)
+	if keyVault.Unlocked() || !bytes.Equal(dbek, zeros) || !bytes.Equal(auditKey, zeros) {
+		t.Fatal("expired vault retained its keys")
+	}
+}
+
+func TestLockAfterCanBeReplacedOrDisabled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var keyVault Vault
+		if _, _, err := keyVault.Create(); err != nil {
+			t.Fatal(err)
+		}
+		defer keyVault.Lock()
+		keyVault.LockAfter(time.Second, func() { t.Error("old timer fired") })
+		keyVault.LockAfter(time.Hour, func() { t.Error("disabled timer fired") })
+		time.Sleep(2 * time.Second)
+		if !keyVault.Unlocked() {
+			t.Fatal("old timer locked the vault")
+		}
+		keyVault.LockAfter(0, nil)
+		time.Sleep(2 * time.Hour)
+		if !keyVault.Unlocked() {
+			t.Fatal("zero duration enabled auto-lock")
+		}
+	})
 }

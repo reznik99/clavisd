@@ -204,7 +204,7 @@ func (a App) Import(ctx context.Context, name, hosts string) error {
 		return fmt.Errorf("read secret: %w", err)
 	}
 	// A piped secret ends in a newline, which is not valid in a header.
-	stub, err := a.Store.AddSecret(ctx, store.KindStatic, name, bound, bytes.TrimRight(value, "\r\n"))
+	stub, err := a.Store.SaveSecret(ctx, store.KindStatic, name, bound, bytes.TrimRight(value, "\r\n"))
 	if err != nil {
 		return fmt.Errorf("add secret: %w", err)
 	}
@@ -271,7 +271,7 @@ func (a App) Login(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("encode login: %w", err)
 	}
-	stub, err := a.Store.AddSecretOAuth(ctx, name, provider.Hosts, value)
+	stub, err := a.Store.SaveSecret(ctx, store.KindOAuth, name, provider.Hosts, value)
 	if err != nil {
 		return fmt.Errorf("store login: %w", err)
 	}
@@ -323,7 +323,7 @@ func (a App) LoginMCP(ctx context.Context, name, address, scope string) error {
 	if err != nil {
 		return fmt.Errorf("encode login: %w", err)
 	}
-	stub, err := a.Store.AddSecretOAuth(ctx, name, []string{store.HostOf(server)}, value)
+	stub, err := a.Store.SaveSecret(ctx, store.KindOAuth, name, []string{store.HostOf(server)}, value)
 	if err != nil {
 		return fmt.Errorf("store login: %w", err)
 	}

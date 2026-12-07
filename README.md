@@ -59,6 +59,7 @@ flowchart LR
 - **OAuth.** `clavisd login` logs in to a Claude subscription, ChatGPT
   subscription, or remote MCP server on the host. It prints client setup
   instructions that use stubs. The proxy refreshes tokens when the service permits it.
+  If Clavis locks during a refresh, it asks you to unlock so it can save the new token.
 
 ## Works with
 
@@ -82,9 +83,12 @@ On the host:
 
 ```sh
 clavisd init                                   # passphrase or FIDO2 security key
-clavisd serve --listen 127.0.0.1:8177          # Default host:port
+clavisd secret import --name github --hosts api.github.com
 clavisd ca show > clavis-ca.pem
+clavisd serve --listen 127.0.0.1:8177          # Default host:port
 ```
+
+Importing the same static secret name again replaces its value and allowed hosts. The stub stays the same.
 
 In the VM, trust `clavis-ca.pem` and point the proxy at the host:
 
@@ -172,7 +176,8 @@ Clavis prompts for insertion and waits up to 60 seconds. Choose **Use passphrase
 After insertion, Clavis asks for the slot's PIN if required, then touch. Cancel stops the unlock.
 Databases with only a passphrase slot prompt directly for that passphrase. These dialogs also appear when `serve` runs from a terminal.
 
-Clavis locks automatically 10 hours after each successful unlock. Set `--lock-after 5m` for a shorter interval or `--lock-after 0` to disable it.
+Clavis by default locks 10 hours after each unlock. Time spent asleep counts. On wake, Clavis checks the deadline before using a key.
+Set `--lock-after 5m` for a shorter interval or `--lock-after 0` to disable it.
 Lock and unlock events show desktop notifications. The touch prompt closes when the key finishes. Cancel stops the unlock.
 After locking, the next HTTPS CONNECT prompts to unlock.
 Requests on an existing tunnel can receive a locked error until then. “Allow for this session”

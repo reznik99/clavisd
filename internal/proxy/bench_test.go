@@ -166,7 +166,7 @@ func BenchmarkHandle(b *testing.B) {
 				}
 				var stub string
 				for i := range secrets {
-					if stub, err = st.AddSecret(ctx, store.KindStatic, fmt.Sprintf("secret-%d", i), []string{"api.example.com"}, []byte("token")); err != nil {
+					if stub, err = st.SaveSecret(ctx, store.KindStatic, fmt.Sprintf("secret-%d", i), []string{"api.example.com"}, []byte("token")); err != nil {
 						b.Fatal(err)
 					}
 				}

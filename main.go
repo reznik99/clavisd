@@ -97,8 +97,9 @@ func command(app cli.App) *ucli.Command {
 				Usage: "Import, list, or delete secrets",
 				Commands: []*ucli.Command{
 					{
-						Name:  "import",
-						Usage: "Store a secret and print its stub",
+						Name:        "import",
+						Usage:       "Import or replace a static secret and print its stub",
+						Description: "Reusing a static secret's name replaces its value and allowed hosts. The stub stays the same.\nChoose another name if an OAuth login already uses it.",
 						Flags: []ucli.Flag{
 							&ucli.StringFlag{
 								Name:  "name",

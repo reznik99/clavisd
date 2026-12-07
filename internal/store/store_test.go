@@ -1,8 +1,11 @@
 package store
 
 import (
+	"database/sql"
+	"errors"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -64,7 +67,7 @@ func TestCreateRefusesAnExistingDatabase(t *testing.T) {
 
 func TestSecretDoesNotDecryptAfterItsHostsAreEdited(t *testing.T) {
 	s := newStore(t)
-	if _, err := s.AddSecret(t.Context(), KindStatic, "github", []string{"api.github.com"}, []byte("token")); err != nil {
+	if _, err := s.SaveSecret(t.Context(), KindStatic, "github", []string{"api.github.com"}, []byte("token")); err != nil {
 		t.Fatal(err)
 	}
 	value, err := s.Decrypt(onlySecret(t, s))
@@ -122,13 +125,17 @@ func TestAuditChainDetectsTampering(t *testing.T) {
 func TestNewLoginKeepsTheStubAndTakesTheNewHosts(t *testing.T) {
 	s := newStore(t)
 	ctx := t.Context()
-	first, err := s.AddSecretOAuth(ctx, "acme", []string{"api.acme.test"}, []byte("old"))
+	first, err := s.SaveSecret(ctx, KindOAuth, "acme", []string{"api.acme.test"}, []byte("old"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := s.AddSecretOAuth(ctx, "acme", []string{"api2.acme.test"}, []byte("new"))
+	previous := onlySecret(t, s)
+	second, err := s.SaveSecret(ctx, KindOAuth, "acme", []string{"api2.acme.test"}, []byte("new"))
 	if err != nil || second != first {
-		t.Fatalf("second AddSecretOAuth = %q, %v; want the first stub %q", second, err, first)
+		t.Fatalf("second SaveSecret = %q, %v; want the first stub %q", second, err, first)
+	}
+	if err := s.UpdateOAuthSecret(ctx, previous, []byte("late refresh")); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("stale token update: got %v, want no matching row", err)
 	}
 	sec := onlySecret(t, s)
 	value, err := s.Decrypt(sec)
@@ -137,18 +144,32 @@ func TestNewLoginKeepsTheStubAndTakesTheNewHosts(t *testing.T) {
 	}
 }
 
-func TestLoginNeverReplacesAnImportedSecret(t *testing.T) {
-	s := newStore(t)
-	ctx := t.Context()
-	if _, err := s.AddSecret(ctx, KindStatic, "github", []string{"api.github.com"}, []byte("api-key")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.AddSecretOAuth(ctx, "github", []string{"api.github.com"}, []byte("token")); err == nil {
-		t.Fatal("AddSecretOAuth replaced an imported secret")
-	}
-	value, err := s.Decrypt(onlySecret(t, s))
-	if err != nil || string(value) != "api-key" {
-		t.Fatalf("imported secret = %q, %v", value, err)
+func TestSaveSecretReplacesOnlyTheSameKind(t *testing.T) {
+	for _, kind := range []Kind{KindStatic, KindOAuth} {
+		for _, incoming := range []Kind{KindStatic, KindOAuth} {
+			t.Run(string(kind)+"_then_"+string(incoming), func(t *testing.T) {
+				s := newStore(t)
+				stub, err := s.SaveSecret(t.Context(), kind, "example", []string{"old.example"}, []byte("old"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				savedStub, err := s.SaveSecret(t.Context(), incoming, "example", []string{"new.example"}, []byte("new"))
+				wantValue, wantHost := "old", "old.example"
+				if kind == incoming {
+					if err != nil || savedStub != stub {
+						t.Fatalf("overwrite returned stub %q, error %v; want %q", savedStub, err, stub)
+					}
+					wantValue, wantHost = "new", "new.example"
+				} else if err == nil {
+					t.Fatal("accepted a change of secret kind")
+				}
+				secret := onlySecret(t, s)
+				value, err := s.Decrypt(secret)
+				if err != nil || string(value) != wantValue || secret.Stub != stub || secret.Kind != kind || !slices.Equal(secret.Hosts, []string{wantHost}) {
+					t.Fatalf("stored stub %q, kind %q, hosts %v, value %q, error %v", secret.Stub, secret.Kind, secret.Hosts, value, err)
+				}
+			})
+		}
 	}
 }
 

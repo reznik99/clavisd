@@ -49,6 +49,7 @@ type Proxy struct {
 	grants    sync.Map                  // secrets approved until restart, by name
 	buffered  atomic.Int64              // bytes of request bodies in memory, within maxBufferedTotal
 	dialogMu  sync.Mutex                // one dialog at a time
+	refreshMu sync.Mutex                // one OAuth refresh and save at a time
 	unlockMu  sync.Mutex                // one unlock at a time
 
 	Unlock  func(context.Context) error                                    // Unlock opens the store's vault on the first connection.
@@ -201,18 +202,22 @@ func (p *Proxy) handleRequest(req *http.Request) (release func(), err error) {
 
 // getSecretValue returns what goes in place of a stub: the value of a static secret, or the access token of a login.
 func (p *Proxy) getSecretValue(ctx context.Context, sec store.Secret) (string, error) {
-	if sec.Kind != store.KindOAuth {
+	switch sec.Kind {
+	case store.KindStatic:
 		value, err := p.Store.Decrypt(sec)
 		if err != nil {
 			return "", fmt.Errorf("read secret: %w", err)
 		}
 		return string(value), nil
+	case store.KindOAuth:
+		login, err := p.getValidLogin(ctx, sec)
+		if err != nil {
+			return "", fmt.Errorf("read login %s: %w", sec.Name, err)
+		}
+		return login.AccessToken, nil
+	default:
+		return "", fmt.Errorf("unsupported secret kind for %s (%s)", sec.Name, sec.Kind)
 	}
-	login, err := p.getValidLogin(ctx, sec)
-	if err != nil {
-		return "", fmt.Errorf("read login %s: %w", sec.Name, err)
-	}
-	return login.AccessToken, nil
 }
 
 // blocked logs why a request is blocked and answers the client with the status alone.
@@ -256,17 +261,14 @@ func (p *Proxy) unlocked(ctx context.Context) error {
 	if err := p.Unlock(context.WithoutCancel(ctx)); err != nil {
 		return err
 	}
+	p.Store.Vault.LockAfter(p.LockAfter, func() {
+		slog.Info("Clavis database locked")
+		dismiss := prompt.Notice("Clavis database locked")
+		time.AfterFunc(10*time.Second, dismiss)
+	})
 	slog.Info("Clavis database unlocked")
 	dismiss := prompt.Notice("Clavis database unlocked")
 	time.AfterFunc(10*time.Second, dismiss)
-	if p.LockAfter > 0 {
-		time.AfterFunc(p.LockAfter, func() {
-			p.Store.Vault.Lock()
-			slog.Info("Clavis database locked")
-			dismiss := prompt.Notice("Clavis database locked")
-			time.AfterFunc(10*time.Second, dismiss)
-		})
-	}
 	return nil
 }
 

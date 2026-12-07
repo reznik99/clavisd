@@ -68,7 +68,7 @@ var (
 	// ErrNotFound means that no secret has the given stub or name.
 	ErrNotFound = errors.New("not found")
 
-	// StubPattern matches every stub that AddSecret creates.
+	// StubPattern matches every stub that SaveSecret creates.
 	StubPattern = regexp.MustCompile(`clavis_stub_[a-z0-9-]+_[0-9a-f]{16}`)
 
 	// namePattern keeps a secret name safe to put inside a stub.
@@ -248,66 +248,62 @@ func (s *Store) DeleteSlot(ctx context.Context, id int64) error {
 	return nil
 }
 
-// AddSecret stores a new secret and returns its stub. It fails if the name is taken.
-func (s *Store) AddSecret(ctx context.Context, kind Kind, name string, hosts []string, value []byte) (string, error) {
+// SaveSecret creates a secret and returns its stub. Saving the same name and kind
+// replaces the value and hosts and keeps the stub. A different kind returns an error.
+func (s *Store) SaveSecret(ctx context.Context, kind Kind, name string, hosts []string, value []byte) (string, error) {
 	if !namePattern.MatchString(name) {
 		return "", fmt.Errorf("secret name %q must match %s", name, namePattern)
 	}
 	if len(hosts) == 0 || len(value) == 0 {
 		return "", errors.New("a secret needs a value and at least one host")
 	}
-	suffix, err := crypto.RandomBytes(8)
-	if err != nil {
-		return "", fmt.Errorf("generate stub: %w", err)
-	}
-	// The random suffix stops one stub from being a substring of another.
-	sec := Secret{Name: name, Stub: fmt.Sprintf("clavis_stub_%s_%x", name, suffix), Hosts: hosts}
-	sealed, err := s.encrypt(sec, value)
-	if err != nil {
-		return "", err
-	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO secrets (name, stub, hosts, sealed, kind) VALUES (?, ?, ?, ?, ?)`,
-		sec.Name, sec.Stub, strings.Join(sec.Hosts, ","), sealed, kind)
-	if err != nil {
-		return "", fmt.Errorf("insert secret: %w", err)
-	}
-	return sec.Stub, nil
-}
 
-// AddSecretOAuth stores a login and returns its stub. A login with a known name replaces the value and the hosts.
-func (s *Store) AddSecretOAuth(ctx context.Context, name string, hosts []string, value []byte) (string, error) {
-	sec, err := s.GetSecretByName(ctx, name)
-	if errors.Is(err, ErrNotFound) {
-		stub, err := s.AddSecret(ctx, KindOAuth, name, hosts, value)
-		if err != nil {
-			return "", fmt.Errorf("add secret: %w", err)
-		}
-		return stub, nil
-	}
-	if err != nil {
+	existing, err := s.GetSecretByName(ctx, name)
+	if err != nil && !errors.Is(err, ErrNotFound) {
 		return "", fmt.Errorf("find secret: %w", err)
 	}
-	if sec.Kind != KindOAuth {
-		return "", fmt.Errorf("the name %q belongs to a %s secret, which a login must not replace", name, sec.Kind)
+	if err == nil && existing.Kind != kind {
+		return "", fmt.Errorf("the name %q belongs to a %s secret, cannot replace secret of different kind", name, existing.Kind)
 	}
-	// The stub stays, so what a client holds keeps working after a refresh or a new login.
-	sec.Hosts = hosts
-	return s.UpdateOAuth(ctx, sec, value)
-}
 
-// UpdateOAuth encrypts the new login and saves it if the stored login still matches sec.
-func (s *Store) UpdateOAuth(ctx context.Context, sec Secret, value []byte) (string, error) {
-	sealed, err := s.encrypt(sec, value)
-	if err != nil {
-		return "", err
+	stub := existing.Stub
+	if existing.Stub == "" {
+		suffix, err := crypto.RandomBytes(8)
+		if err != nil {
+			return "", fmt.Errorf("generate stub: %w", err)
+		}
+		stub = fmt.Sprintf("clavis_stub_%s_%x", name, suffix)
 	}
-	var stub string
-	err = s.db.QueryRowContext(ctx, `UPDATE secrets SET hosts = ?, sealed = ? WHERE stub = ? AND kind = ? AND sealed = ? RETURNING stub`,
-		strings.Join(sec.Hosts, ","), sealed, sec.Stub, KindOAuth, sec.sealed).Scan(&stub)
+	sealed, err := s.Vault.EncryptSecret(value, crypto.SecretAAD(name, stub, hosts))
 	if err != nil {
-		return "", fmt.Errorf("update secret: %w", err)
+		return "", fmt.Errorf("encrypt secret %s: %w", name, err)
+	}
+	if existing.sealed != nil {
+		err = s.db.QueryRowContext(ctx, `UPDATE secrets SET hosts = ?, sealed = ? WHERE stub = ? AND kind = ? AND sealed = ? RETURNING stub`,
+			strings.Join(hosts, ","), sealed, stub, kind, existing.sealed).Scan(&stub)
+	} else {
+		_, err = s.db.ExecContext(ctx, `INSERT INTO secrets (name, stub, hosts, sealed, kind) VALUES (?, ?, ?, ?, ?)`,
+			name, stub, strings.Join(hosts, ","), sealed, kind)
+	}
+	if err != nil {
+		return "", fmt.Errorf("save secret: %w", err)
 	}
 	return stub, nil
+}
+
+// UpdateOAuthSecret saves a rotated token.
+// The previous ciphertext must still match, so a concurrent login or deletion takes precedence.
+func (s *Store) UpdateOAuthSecret(ctx context.Context, sec Secret, value []byte) error {
+	sealed, err := s.Vault.EncryptSecret(value, crypto.SecretAAD(sec.Name, sec.Stub, sec.Hosts))
+	if err != nil {
+		return fmt.Errorf("encrypt secret %s: %w", sec.Name, err)
+	}
+	err = s.db.QueryRowContext(ctx, `UPDATE secrets SET sealed = ? WHERE stub = ? AND kind = ? AND sealed = ? RETURNING stub`,
+		sealed, sec.Stub, KindOAuth, sec.sealed).Scan(&sec.Stub)
+	if err != nil {
+		return fmt.Errorf("update secret: %w", err)
+	}
+	return nil
 }
 
 // ListSecrets returns every secret, sorted by name.
@@ -381,16 +377,6 @@ func (s *Store) DeleteSecret(ctx context.Context, name string) error {
 		return fmt.Errorf("no secret named %q", name)
 	}
 	return nil
-}
-
-// encrypt binds the ciphertext to the secret's name, stub and hosts.
-func (s *Store) encrypt(sec Secret, value []byte) ([]byte, error) {
-	aad := crypto.SecretAAD(sec.Name, sec.Stub, sec.Hosts)
-	sealed, err := s.Vault.EncryptSecret(value, aad)
-	if err != nil {
-		return nil, fmt.Errorf("encrypt secret %s: %w", sec.Name, err)
-	}
-	return sealed, nil
 }
 
 // Decrypt returns the value. It fails if the name, stub or hosts changed after encryption.

@@ -100,7 +100,7 @@ func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 		t.Fatal(err)
 	}
 	boundHost := f.bound.Listener.Addr().String()
-	if f.stub, err = st.AddSecret(ctx, store.KindStatic, "github", []string{boundHost}, []byte(realToken)); err != nil {
+	if f.stub, err = st.SaveSecret(ctx, store.KindStatic, "github", []string{boundHost}, []byte(realToken)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -265,7 +265,7 @@ func TestOpenDialogDoesNotBlockGrantedSecret(t *testing.T) {
 	f.get(t, f.bound.URL, false) // grants the first secret until restart
 
 	host := f.bound.Listener.Addr().String()
-	stub, err := f.proxy.Store.AddSecret(t.Context(), store.KindStatic, "other", []string{host}, []byte("other-token"))
+	stub, err := f.proxy.Store.SaveSecret(t.Context(), store.KindStatic, "other", []string{host}, []byte("other-token"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +303,7 @@ func TestOpenDialogDoesNotBlockGrantedSecret(t *testing.T) {
 func TestFilledSecretIsNeverShownOrStored(t *testing.T) {
 	f := newFixture(t, prompt.AllowOnce)
 	host := f.bound.Listener.Addr().String()
-	other, err := f.proxy.Store.AddSecret(t.Context(), store.KindStatic, "other", []string{host}, []byte("other-token"))
+	other, err := f.proxy.Store.SaveSecret(t.Context(), store.KindStatic, "other", []string{host}, []byte("other-token"))
 	if err != nil {
 		t.Fatal(err)
 	}

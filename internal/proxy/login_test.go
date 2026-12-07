@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +20,7 @@ import (
 	"github.com/reznik99/clavisd/internal/oauth"
 	"github.com/reznik99/clavisd/internal/prompt"
 	"github.com/reznik99/clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/vault"
 )
 
 func TestExpiredLoginIsRefreshedOnce(t *testing.T) {
@@ -62,7 +65,7 @@ func TestExpiredLoginIsRefreshedOnce(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if f.stub, err = f.proxy.Store.AddSecretOAuth(ctx, name, agent.Hosts, encoded); err != nil {
+				if f.stub, err = f.proxy.Store.SaveSecret(ctx, store.KindOAuth, name, agent.Hosts, encoded); err != nil {
 					t.Fatal(err)
 				}
 				var clients sync.WaitGroup
@@ -96,7 +99,7 @@ func TestExpiredLoginIsRefreshedOnce(t *testing.T) {
 
 func TestMCPRefreshAfterRestart(t *testing.T) {
 	f := newFixture(t, prompt.AllowSession)
-	locked := make(chan struct{}, 1)
+	var unlocks atomic.Int64
 	var refreshes atomic.Int64
 	provider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := refreshes.Add(1)
@@ -104,22 +107,16 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 			t.Error(err)
 		}
 		wantRefresh := "refresh-1"
-		if n == 2 {
+		if n > 1 {
 			wantRefresh = "refresh-2"
 		}
 		if r.PostForm.Get("grant_type") != "refresh_token" || r.PostForm.Get("refresh_token") != wantRefresh || r.PostForm.Get("client_id") != "registered-client" {
 			t.Errorf("refresh form = %v", r.PostForm)
 		}
-		go func() {
-			f.proxy.Store.Vault.Lock()
-			locked <- struct{}{}
-		}()
-		select {
-		case <-locked:
-			t.Error("vault locked before the provider returned the rotated token")
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		case <-time.After(50 * time.Millisecond):
+		// Expire the vault while the provider is responding, before Clavis can save the rotated token.
+		f.proxy.Store.Vault.LockAfter(time.Nanosecond, nil)
+		if _, err := f.proxy.Store.Vault.DecryptSecret(nil, nil); !errors.Is(err, vault.ErrLocked) {
+			t.Errorf("new key use during an expired refresh: got %v, want ErrLocked", err)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if _, err := io.WriteString(w, `{"access_token":"new-mcp-access","refresh_token":"refresh-2","expires_in":3600}`); err != nil {
@@ -133,7 +130,7 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 	}
 	encoded, _ := json.Marshal(login)
 	var err error
-	f.stub, err = f.proxy.Store.AddSecretOAuth(t.Context(), "mcp", []string{f.bound.Listener.Addr().String()}, encoded)
+	f.stub, err = f.proxy.Store.SaveSecret(t.Context(), store.KindOAuth, "mcp", []string{f.bound.Listener.Addr().String()}, encoded)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,21 +152,16 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.proxy = &Proxy{Store: reopened, Approve: f.proxy.Approve, Transport: f.proxy.Transport}
+	f.proxy.Unlock = func(context.Context) error {
+		if unlocks.Add(1) == 3 {
+			return errors.New("user declined unlock")
+		}
+		return f.unlock(reopened)
+	}
 	f.serve(t)
 	for range 2 {
 		if status := f.get(t, f.bound.URL+"/mcp", false); status != http.StatusOK {
 			t.Fatalf("status = %d", status)
-		}
-		select {
-		case <-locked:
-			if reopened.Vault.Unlocked() {
-				t.Fatal("vault is still unlocked after auto-lock")
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("vault did not lock after refresh")
-		}
-		if err := f.unlock(reopened); err != nil {
-			t.Fatal(err)
 		}
 		sec, err := reopened.GetSecretByName(t.Context(), "mcp")
 		if err != nil || sec.Stub != originalStub {
@@ -182,11 +174,15 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 		// Expire the saved token to prove the second refresh uses the rotated token and saved metadata.
 		stored.ExpiresAt = time.Now().Add(-time.Minute)
 		encoded, _ := json.Marshal(stored)
-		if _, err := reopened.AddSecretOAuth(t.Context(), "mcp", sec.Hosts, encoded); err != nil {
+		if _, err := reopened.SaveSecret(t.Context(), store.KindOAuth, "mcp", sec.Hosts, encoded); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if refreshes.Load() != 2 || !slices.Equal(f.bound.received(), []string{"Bearer new-mcp-access", "Bearer new-mcp-access"}) {
+	// On the third rotation, decline the unlock. The proxy must withhold the token.
+	if status := f.get(t, f.bound.URL+"/mcp", false); status != http.StatusInternalServerError {
+		t.Fatalf("declined unlock: got HTTP %d", status)
+	}
+	if refreshes.Load() != 3 || unlocks.Load() != 3 || reopened.Vault.Unlocked() || !slices.Equal(f.bound.received(), []string{"Bearer new-mcp-access", "Bearer new-mcp-access"}) {
 		t.Fatalf("refreshes = %d, API received %v", refreshes.Load(), f.bound.received())
 	}
 }
@@ -235,7 +231,7 @@ func TestOAuthExpiryAndIsolation(t *testing.T) {
 				}
 				encoded, _ := json.Marshal(login)
 				var err error
-				f.stub, err = f.proxy.Store.AddSecretOAuth(t.Context(), name, []string{f.bound.Listener.Addr().String()}, encoded)
+				f.stub, err = f.proxy.Store.SaveSecret(t.Context(), store.KindOAuth, name, []string{f.bound.Listener.Addr().String()}, encoded)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -328,7 +324,7 @@ func TestTokenRefreshIsIntercepted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stub, err := f.proxy.Store.AddSecretOAuth(ctx, "acme", acme.Hosts, login)
+	stub, err := f.proxy.Store.SaveSecret(ctx, store.KindOAuth, "acme", acme.Hosts, login)
 	if err != nil {
 		t.Fatal(err)
 	}

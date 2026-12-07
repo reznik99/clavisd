@@ -13,6 +13,7 @@ import (
 
 	"github.com/reznik99/clavisd/internal/oauth"
 	"github.com/reznik99/clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/vault"
 )
 
 const (
@@ -104,8 +105,8 @@ func (p *Proxy) decryptLogin(sec store.Secret) (oauth.Login, error) {
 // refreshLogin gets a new access token from the provider and stores the new login.
 func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, error) {
 	// One at a time: a second refresh with the same refresh token would fail.
-	p.Store.Vault.BeginRefresh()
-	defer p.Store.Vault.EndRefresh()
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
 	sec, err := p.Store.GetSecretByName(ctx, name)
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("load login: %w", err)
@@ -127,13 +128,14 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 	}
 
 	// A client that hangs up must not lose a refresh token that the provider has already replaced.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	ctx = context.WithoutCancel(ctx)
+	providerCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	client := &http.Client{Transport: p.Transport}
 	if login.MCP != nil {
-		login, err = login.RefreshMCP(ctx, client)
+		login, err = login.RefreshMCP(providerCtx, client)
 	} else {
-		login, err = provider.Refresh(ctx, client, login)
+		login, err = provider.Refresh(providerCtx, client, login)
 	}
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("ask provider: %w", err)
@@ -142,7 +144,14 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("encode login: %w", err)
 	}
-	if _, err := p.Store.UpdateOAuth(ctx, sec, value); err != nil {
+	err = p.Store.UpdateOAuthSecret(ctx, sec, value)
+	if errors.Is(err, vault.ErrLocked) {
+		if err := p.unlocked(ctx); err != nil {
+			return oauth.Login{}, fmt.Errorf("unlock to save rotated token: %w", err)
+		}
+		err = p.Store.UpdateOAuthSecret(ctx, sec, value)
+	}
+	if err != nil {
 		return oauth.Login{}, fmt.Errorf("store login: %w", err)
 	}
 	slog.Info("Login refreshed", "login", name, "expires", login.ExpiresAt.Format(time.RFC3339))

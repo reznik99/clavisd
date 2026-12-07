@@ -388,7 +388,7 @@ func testMCPLogin(t *testing.T, input string) {
 	if err := app.LoginMCP(ctx, "anthropic", "https://mcp.example/mcp", ""); err == nil {
 		t.Fatal("MCP login accepted an agent provider name")
 	}
-	if _, err := st.AddSecret(t.Context(), store.KindStatic, "static", []string{"mcp.example"}, []byte("existing-static")); err != nil {
+	if _, err := st.SaveSecret(t.Context(), store.KindStatic, "static", []string{"mcp.example"}, []byte("existing-static")); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.LoginMCP(ctx, "static", "https://mcp.example/mcp", ""); err == nil {
