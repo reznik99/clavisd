@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/reznik99/clavisd/internal/oauth"
@@ -20,6 +21,12 @@ const (
 	refreshMargin  = 5 * time.Minute // how long before its expiry an access token is replaced
 	maxRefreshBody = 64 << 10        // far above the size of a real token request
 )
+
+type claudeRefreshReply struct {
+	oauth.StubTokens
+	ExpiresIn int64  `json:"expires_in"`
+	Scope     string `json:"scope"`
+}
 
 // interceptTokenRefresh answers a token refresh from a client with stub tokens as JSON, so the refresh never
 // reaches the provider. It returns nil if req is not a token refresh.
@@ -54,12 +61,23 @@ func (p *Proxy) interceptTokenRefresh(req *http.Request) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read login %s: %w", name, err)
 		}
-		answer, err := json.Marshal(login.StubTokens(sec.Stub))
+		tokens := login.StubTokens(sec.Stub)
+		var reply []byte
+		switch name {
+		case "anthropic":
+			reply, err = json.Marshal(claudeRefreshReply{
+				StubTokens: tokens,
+				ExpiresIn:  int64(oauth.ClaudeStubLifetime / time.Second),
+				Scope:      strings.Join(provider.Config.Scopes, " "),
+			})
+		default:
+			reply, err = json.Marshal(tokens)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("encode stub tokens: %w", err)
 		}
 		slog.Info("Token refresh intercepted", "login", name)
-		return answer, nil
+		return reply, nil
 	}
 	return nil, nil
 }

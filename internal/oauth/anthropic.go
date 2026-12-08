@@ -13,6 +13,9 @@ import (
 	"golang.org/x/oauth2"
 )
 
+// ClaudeStubLifetime controls when Claude schedules a refresh of its stub.
+const ClaudeStubLifetime = 10 * 365 * 24 * time.Hour
+
 // anthropicScopes is what Claude Code asks for, the login file repeats them.
 var anthropicScopes = []string{
 	"user:profile", "user:inference", "user:sessions:claude_code", "user:mcp_servers", "user:file_upload", "user:plugins",
@@ -47,7 +50,7 @@ var Anthropic = Provider{
 // limits in Claude Code, so the login goes ahead without it.
 func claudeCredentialsFile(ctx context.Context, client *http.Client, stub string, login Login) (string, error) {
 	stubbed := login.StubTokens(stub)
-	expiry := time.Now().AddDate(10, 0, 0).UnixMilli()
+	expiry := time.Now().Add(ClaudeStubLifetime).UnixMilli()
 	fields := map[string]any{
 		"accessToken":           stubbed.AccessToken,
 		"refreshToken":          stubbed.RefreshToken,

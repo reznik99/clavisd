@@ -64,9 +64,16 @@ type Login struct {
 	MCP          *oauth2.Config `json:"mcp,omitempty"`      // saved MCP refresh settings; nil for agent logins
 }
 
+// StubTokens holds the token fields agents receive during setup and refresh.
+type StubTokens struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	IDToken      string `json:"id_token,omitempty"`
+}
+
 // StubTokens lets agents read account metadata without receiving usable provider tokens.
-func (l Login) StubTokens(stub string) Login {
-	stubbed := Login{AccessToken: stub, RefreshToken: stub, ExpiresAt: l.ExpiresAt}
+func (l Login) StubTokens(stub string) StubTokens {
+	stubbed := StubTokens{AccessToken: stub, RefreshToken: stub}
 	if readable, isJWT := trimSignature(l.AccessToken); isJWT {
 		stubbed.AccessToken = readable + "." + stub
 	}

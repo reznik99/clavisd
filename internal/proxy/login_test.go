@@ -280,9 +280,15 @@ func TestOAuthExpiryAndIsolation(t *testing.T) {
 						t.Fatalf("token endpoint status = %d, API status = %d", resp.StatusCode, status)
 					}
 					if resp.StatusCode == http.StatusOK {
-						var stubbed oauth.Login
+						var stubbed struct {
+							AccessToken string `json:"access_token"`
+							ExpiresIn   int64  `json:"expires_in"`
+						}
 						if err := json.Unmarshal(answer, &stubbed); err != nil || stubbed.AccessToken != f.stub {
 							t.Fatalf("token endpoint did not return the stub: %s, %v", answer, err)
+						}
+						if name == "anthropic" && stubbed.ExpiresIn <= 0 {
+							t.Fatalf("Claude received no usable expiry: %s", answer)
 						}
 					}
 				}
@@ -299,13 +305,21 @@ func TestOAuthExpiryAndIsolation(t *testing.T) {
 }
 
 func TestTokenRefreshIsIntercepted(t *testing.T) {
+	for _, name := range []string{"openai", "anthropic"} {
+		t.Run(name, func(t *testing.T) { testAgentRefreshReply(t, name) })
+	}
+}
+
+func testAgentRefreshReply(t *testing.T, name string) {
+	t.Helper()
 	f := newFixture(t, prompt.AllowOnce)
 	ctx := t.Context()
 
 	// The bound server is the API of the provider and also its token URL.
 	host := f.bound.Listener.Addr().String()
-	acme := oauth.Provider{
+	agent := oauth.Provider{
 		Config: &oauth2.Config{
+			Scopes: oauth.Providers[name].Config.Scopes,
 			Endpoint: oauth2.Endpoint{
 				TokenURL:  f.bound.URL + "/oauth/token",
 				AuthStyle: oauth2.AuthStyleInParams,
@@ -313,25 +327,26 @@ func TestTokenRefreshIsIntercepted(t *testing.T) {
 		},
 		Hosts: []string{host},
 	}
-	f.proxy.Providers = map[string]oauth.Provider{"acme": acme}
+	f.proxy.Providers = map[string]oauth.Provider{name: agent}
 	encode := base64.RawURLEncoding.EncodeToString
 	accessClaims := encode([]byte(`{"alg":"RS256"}`)) + "." + encode([]byte(`{"sub":"user"}`))
 	idClaims := encode([]byte(`{"alg":"RS256"}`)) + "." + encode([]byte(`{"email":"user@acme.test"}`))
 	realAccess := accessClaims + ".real-signature"
+	expiresAt := time.Now().UTC().Add(time.Hour)
 	login, err := json.Marshal(oauth.Login{
-		AccessToken: realAccess, RefreshToken: "real-refresh", IDToken: idClaims + ".real-id-signature", ExpiresAt: time.Now().Add(time.Hour),
+		AccessToken: realAccess, RefreshToken: "real-refresh", IDToken: idClaims + ".real-id-signature", ExpiresAt: expiresAt,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	stub, err := f.proxy.Store.SaveSecret(ctx, store.KindOAuth, "acme", acme.Hosts, login)
+	stub, err := f.proxy.Store.SaveSecret(ctx, store.KindOAuth, name, agent.Hosts, login)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// The tool refreshes with the stub, which is all it holds.
 	body := strings.NewReader(`{"grant_type":"refresh_token","refresh_token":"` + stub + `"}`)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, acme.Config.Endpoint.TokenURL, body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, agent.Config.Endpoint.TokenURL, body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,15 +361,34 @@ func TestTokenRefreshIsIntercepted(t *testing.T) {
 	if err := resp.Body.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var stubbed oauth.Login
+	var stubbed struct {
+		AccessToken  string          `json:"access_token"`
+		RefreshToken string          `json:"refresh_token"`
+		IDToken      string          `json:"id_token"`
+		ExpiresAt    json.RawMessage `json:"expires_at"`
+		ExpiresIn    *int64          `json:"expires_in"`
+		Scope        string          `json:"scope"`
+	}
 	if err := json.Unmarshal(answer, &stubbed); err != nil {
 		t.Fatalf("answer %q: %v", answer, err)
+	}
+	if stubbed.ExpiresAt != nil {
+		t.Fatalf("unexpected expires_at in refresh reply: %s", answer)
 	}
 	if strings.Contains(string(answer), "real-") || len(f.bound.received()) != 0 {
 		t.Fatalf("answer = %s, and the provider received %q", answer, f.bound.received())
 	}
 	if stubbed.AccessToken != accessClaims+"."+stub || stubbed.RefreshToken != stub || stubbed.IDToken != idClaims+".removed" {
 		t.Fatalf("stub tokens = %+v", stubbed)
+	}
+
+	if name == "anthropic" {
+		const wantSeconds = 3650 * 24 * 60 * 60
+		if stubbed.ExpiresIn == nil || *stubbed.ExpiresIn != wantSeconds || stubbed.Scope != strings.Join(agent.Config.Scopes, " ") {
+			t.Fatalf("Claude refresh metadata: %s", answer)
+		}
+	} else if stubbed.ExpiresIn != nil || stubbed.Scope != "" {
+		t.Fatalf("unexpected change to Codex refresh metadata: %s", answer)
 	}
 
 	// The API gets the whole real token in place of the stub token.
