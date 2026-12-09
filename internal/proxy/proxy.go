@@ -66,6 +66,7 @@ func (p *Proxy) Handler() http.Handler {
 	if p.Transport == nil {
 		p.Transport = http.DefaultTransport.(*http.Transport).Clone()
 		p.Transport.Proxy = nil
+		p.Transport.MaxIdleConnsPerHost = 64 // Reuse upstream connections between bursts to the same host.
 	}
 	errorLog := slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn)
 
