@@ -123,14 +123,20 @@ func TestAuditChainDetectsTampering(t *testing.T) {
 }
 
 func TestNewLoginKeepsTheStubAndTakesTheNewHosts(t *testing.T) {
+	for _, kind := range []Kind{KindOAuth, KindAWS} {
+		t.Run(string(kind), func(t *testing.T) { testReplaceLogin(t, kind) })
+	}
+}
+
+func testReplaceLogin(t *testing.T, kind Kind) {
 	s := newStore(t)
 	ctx := t.Context()
-	first, err := s.SaveSecret(ctx, KindOAuth, "acme", []string{"api.acme.test"}, []byte("old"))
+	first, err := s.SaveSecret(ctx, kind, "acme", []string{"api.acme.test"}, []byte("old"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	previous := onlySecret(t, s)
-	second, err := s.SaveSecret(ctx, KindOAuth, "acme", []string{"api2.acme.test"}, []byte("new"))
+	second, err := s.SaveSecret(ctx, kind, "acme", []string{"api2.acme.test"}, []byte("new"))
 	if err != nil || second != first {
 		t.Fatalf("second SaveSecret = %q, %v; want the first stub %q", second, err, first)
 	}
@@ -139,14 +145,15 @@ func TestNewLoginKeepsTheStubAndTakesTheNewHosts(t *testing.T) {
 	}
 	sec := onlySecret(t, s)
 	value, err := s.Decrypt(sec)
-	if err != nil || string(value) != "new" || sec.Hosts[0] != "api2.acme.test" || sec.Kind != KindOAuth {
+	if err != nil || string(value) != "new" || sec.Hosts[0] != "api2.acme.test" || sec.Kind != kind {
 		t.Fatalf("secret = %q for %v, kind %s, %v", value, sec.Hosts, sec.Kind, err)
 	}
 }
 
 func TestSaveSecretReplacesOnlyTheSameKind(t *testing.T) {
-	for _, kind := range []Kind{KindStatic, KindOAuth} {
-		for _, incoming := range []Kind{KindStatic, KindOAuth} {
+	kinds := []Kind{KindStatic, KindOAuth, KindAWS}
+	for _, kind := range kinds {
+		for _, incoming := range kinds {
 			t.Run(string(kind)+"_then_"+string(incoming), func(t *testing.T) {
 				s := newStore(t)
 				stub, err := s.SaveSecret(t.Context(), kind, "example", []string{"old.example"}, []byte("old"))

@@ -69,8 +69,7 @@ flowchart LR
   claude.ai features, Codex keeps its plan.
 - Remote MCP servers with automatic OAuth registration, through Claude Code,
   Codex, or OpenCode. See [Remote MCP login](#remote-mcp-login).
-- Not yet the AWS CLI. SigV4 signs each request with the secret key, so a stub
-  swap is not enough. Signing requests in the proxy is on the roadmap.
+- AWS CLI with an IAM Identity Center profile. See [AWS CLI (beta)](#aws-cli-beta).
 
 ## Quick start
 
@@ -111,10 +110,31 @@ clavisd login --name anthropic    # Claude Code
 clavisd login --name openai       # Codex
 ```
 
-Without `--url`, login selects an agent provider.
 Omit `--name` to choose the provider interactively.
 After browser approval, run the printed setup command inside the VM.
 It writes the agent's login file with stubs in place of real tokens.
+
+### AWS CLI (beta)
+
+On the host, log in with a profile from `~/.aws/config` or `AWS_CONFIG_FILE`.
+The profile must name an `sso_session`, account ID and role.
+
+```sh
+clavisd login --name aws --profile dev
+```
+
+Run the printed setup commands in the VM with a fresh AWS profile. Set
+`HTTPS_PROXY` and point `AWS_CA_BUNDLE` at the CA bundle that includes Clavis.
+Then run `aws sts get-caller-identity --profile dev`.
+
+Clavis stores one encrypted row per profile. It renews role credentials on demand.
+When SSO expires, repeat the host login. The VM keeps the same stub.
+
+The beta signs ordinary regional SigV4 requests for STS, ECR, ECS, Lambda,
+CloudWatch Logs, S3 (path style), SSM, Secrets Manager and DynamoDB in the
+profile's region, using standard commercial AWS endpoints. Presigned URLs,
+SigV4a and signed streaming uploads are unsupported. AWS API responses reach
+the VM, including ECR passwords and values requested from Secrets Manager.
 
 ### Remote MCP login
 

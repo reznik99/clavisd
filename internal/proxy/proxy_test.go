@@ -380,7 +380,7 @@ func TestAClientThatGivesUpCancelsItsDialog(t *testing.T) {
 func TestBufferBodyMakesKnownLengthBodiesReplayable(t *testing.T) {
 	p := &Proxy{}
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.github.com/", strings.NewReader("0123456789"))
-	release, err := p.bufferBody(req)
+	body, release, err := p.bufferBody(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +390,7 @@ func TestBufferBodyMakesKnownLengthBodiesReplayable(t *testing.T) {
 	}
 	first, _ := io.ReadAll(req.Body)
 	second, _ := io.ReadAll(again)
-	if string(first) != "0123456789" || string(second) != "0123456789" || p.buffered.Load() != 10 {
+	if string(body) != "0123456789" || string(first) != "0123456789" || string(second) != "0123456789" || p.buffered.Load() != 10 {
 		t.Fatalf("body %q, replay %q, %d bytes held", first, second, p.buffered.Load())
 	}
 	release()
@@ -402,7 +402,7 @@ func TestBufferBodyMakesKnownLengthBodiesReplayable(t *testing.T) {
 	for _, length := range []int64{-1, maxBufferedBody + 1, 10} {
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.github.com/", strings.NewReader("0123456789"))
 		req.ContentLength = length
-		if _, err := p.bufferBody(req); err != nil || req.GetBody != nil || p.buffered.Load() != maxBufferedTotal-5 {
+		if body, _, err := p.bufferBody(req); err != nil || body != nil || req.GetBody != nil || p.buffered.Load() != maxBufferedTotal-5 {
 			t.Fatalf("length %d: replayable %v, %d bytes held, %v", length, req.GetBody != nil, p.buffered.Load(), err)
 		}
 	}

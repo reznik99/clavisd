@@ -30,6 +30,7 @@ const (
 	// BackendFIDO2 derives the wrapping key from the hmac-secret of a FIDO2 security key.
 	BackendFIDO2 Backend = "fido2"
 
+	KindAWS    Kind = "aws"    // IAM Identity Center session and role for one profile
 	KindStatic Kind = "static" // a secret that the user imported, such as an API key
 	KindOAuth  Kind = "oauth"  // a token that the proxy took from an OAuth login
 
@@ -74,6 +75,9 @@ var (
 	// namePattern keeps a secret name safe to put inside a stub.
 	namePattern = regexp.MustCompile(`^[a-z0-9-]+$`)
 )
+
+// ValidName reports whether a name can be included in a Clavis stub.
+func ValidName(name string) bool { return namePattern.MatchString(name) }
 
 // Backend names the way the wrapping key is obtained.
 type Backend string
@@ -251,7 +255,7 @@ func (s *Store) DeleteSlot(ctx context.Context, id int64) error {
 // SaveSecret creates a secret and returns its stub. Saving the same name and kind
 // replaces the value and hosts and keeps the stub. A different kind returns an error.
 func (s *Store) SaveSecret(ctx context.Context, kind Kind, name string, hosts []string, value []byte) (string, error) {
-	if !namePattern.MatchString(name) {
+	if !ValidName(name) {
 		return "", fmt.Errorf("secret name %q must match %s", name, namePattern)
 	}
 	if len(hosts) == 0 || len(value) == 0 {
@@ -291,15 +295,18 @@ func (s *Store) SaveSecret(ctx context.Context, kind Kind, name string, hosts []
 	return stub, nil
 }
 
-// UpdateOAuthSecret saves a rotated token.
+// UpdateOAuthSecret saves refreshed agent, MCP or AWS login credentials.
 // The previous ciphertext must still match, so a concurrent login or deletion takes precedence.
 func (s *Store) UpdateOAuthSecret(ctx context.Context, sec Secret, value []byte) error {
+	if sec.Kind != KindOAuth && sec.Kind != KindAWS {
+		return errors.New("expected a login secret")
+	}
 	sealed, err := s.Vault.EncryptSecret(value, crypto.SecretAAD(sec.Name, sec.Stub, sec.Hosts))
 	if err != nil {
 		return fmt.Errorf("encrypt secret %s: %w", sec.Name, err)
 	}
 	err = s.db.QueryRowContext(ctx, `UPDATE secrets SET sealed = ? WHERE stub = ? AND kind = ? AND sealed = ? RETURNING stub`,
-		sealed, sec.Stub, KindOAuth, sec.sealed).Scan(&sec.Stub)
+		sealed, sec.Stub, sec.Kind, sec.sealed).Scan(&sec.Stub)
 	if err != nil {
 		return fmt.Errorf("update secret: %w", err)
 	}

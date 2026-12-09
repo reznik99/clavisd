@@ -84,3 +84,12 @@ end run`, text)
 	_ = cmd.Run()
 	return func() {}
 }
+
+// Message shows an informational dialog with an OK button.
+func Message(ctx context.Context, text string) error {
+	cmd := exec.CommandContext(ctx, "osascript", "-e", `on run argv
+	display dialog (item 1 of argv) with title "Clavis" buttons {"OK"} default button "OK" giving up after `+timeoutSeconds+`
+end run`, text)
+	cmd.Env = environment(osascriptEnv)
+	return cmd.Run()
+}

@@ -45,11 +45,15 @@ func command(app cli.App) *ucli.Command {
 			},
 			{
 				Name:  "login",
-				Usage: "Log in to an agent or remote MCP server",
+				Usage: "Log in to an agent, AWS SSO or a remote MCP server",
 				Flags: []ucli.Flag{
 					&ucli.StringFlag{
 						Name:  "name",
-						Usage: "Agent provider (anthropic or openai) or MCP connection name; prompts if omitted",
+						Usage: "Agent provider, aws, or MCP connection name; prompts if omitted",
+					},
+					&ucli.StringFlag{
+						Name:  "profile",
+						Usage: "Host AWS SSO profile; prompts if omitted with --name aws",
 					},
 					&ucli.StringFlag{
 						Name:  "url",
@@ -61,6 +65,9 @@ func command(app cli.App) *ucli.Command {
 					},
 				},
 				Before: func(ctx context.Context, cmd *ucli.Command) (context.Context, error) {
+					if cmd.IsSet("profile") && (cmd.String("name") != "aws" || cmd.String("url") != "") {
+						return ctx, errors.New("--profile requires --name aws without --url")
+					}
 					if cmd.String("scope") != "" && cmd.String("url") == "" {
 						return ctx, errors.New("--scope requires --url")
 					}
@@ -69,6 +76,9 @@ func command(app cli.App) *ucli.Command {
 				Action: execute(&app, func(ctx context.Context, cmd *ucli.Command) error {
 					if address := cmd.String("url"); address != "" {
 						return app.LoginMCP(ctx, cmd.String("name"), address, cmd.String("scope"))
+					}
+					if cmd.String("name") == "aws" {
+						return app.LoginAWS(ctx, cmd.String("profile"))
 					}
 					return app.Login(ctx, cmd.String("name"))
 				}),

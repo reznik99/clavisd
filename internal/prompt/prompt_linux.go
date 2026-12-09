@@ -100,3 +100,10 @@ func zenityDecision(exitCode int, output string) Decision {
 		return Deny
 	}
 }
+
+// Message shows an informational dialog with an OK button.
+func Message(ctx context.Context, text string) error {
+	cmd := exec.CommandContext(ctx, "zenity", "--info", "--no-markup", "--title=Clavis", "--text="+text, "--timeout="+timeoutSeconds)
+	cmd.Env = environment(zenityEnv, "NO_AT_BRIDGE=1", "GTK_A11Y=none")
+	return cmd.Run()
+}

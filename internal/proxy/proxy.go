@@ -17,6 +17,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
+	"github.com/reznik99/clavisd/internal/awsauth"
 	"github.com/reznik99/clavisd/internal/oauth"
 	"github.com/reznik99/clavisd/internal/prompt"
 	"github.com/reznik99/clavisd/internal/store"
@@ -51,6 +54,8 @@ type Proxy struct {
 	dialogMu  sync.Mutex                // one dialog at a time
 	refreshMu sync.Mutex                // one OAuth refresh and save at a time
 	unlockMu  sync.Mutex                // one unlock at a time
+
+	awsRenewals singleflight.Group // concurrent requests for one profile share its renewal
 
 	Unlock  func(context.Context) error                                    // Unlock opens the store's vault on the first connection.
 	Approve func(context.Context, prompt.Request) (prompt.Decision, error) // Shows the approval dialog
@@ -157,6 +162,7 @@ func (p *Proxy) handleRequest(req *http.Request) (release func(), err error) {
 
 	// The secrets the request may use: known stubs, bound to the host.
 	var secrets []store.Secret
+	var credential awsauth.Credential
 	for _, stub := range findStubs(req) {
 		sec, err := p.Store.GetSecretByStub(req.Context(), stub)
 		if errors.Is(err, store.ErrNotFound) {
@@ -171,6 +177,14 @@ func (p *Proxy) handleRequest(req *http.Request) (release func(), err error) {
 			logger.Warn("Stub sent to unbound host, left unfilled", "secret", sec.Name)
 			continue
 		}
+		if sec.Kind == store.KindAWS {
+			credential = awsauth.ParseCredential(req.Header.Get("Authorization"))
+			if credential.AccessKeyID != stub {
+				continue
+			}
+			secrets = []store.Secret{sec}
+			break
+		}
 		secrets = append(secrets, sec)
 	}
 	if len(secrets) == 0 {
@@ -179,7 +193,8 @@ func (p *Proxy) handleRequest(req *http.Request) (release func(), err error) {
 
 	// Read before the wait: the server notices a client that hangs up only once the body is consumed, and
 	// a body in memory can be resent if the upstream connection drops.
-	if release, err = p.bufferBody(req); err != nil {
+	body, release, err := p.bufferBody(req)
+	if err != nil {
 		return release, fmt.Errorf("read request body: %w", err)
 	}
 	for _, sec := range secrets {
@@ -191,6 +206,9 @@ func (p *Proxy) handleRequest(req *http.Request) (release func(), err error) {
 
 	// Nothing is decrypted or filled before every approval, so no dialog or audit entry can show a secret.
 	for _, sec := range secrets {
+		if sec.Kind == store.KindAWS {
+			return release, p.signAWS(req, sec, credential, body)
+		}
 		value, err := p.getSecretValue(req.Context(), sec)
 		if err != nil {
 			return release, fmt.Errorf("fill stub: %w", err)
@@ -224,6 +242,10 @@ func (p *Proxy) getSecretValue(ctx context.Context, sec store.Secret) (string, e
 func blocked(w http.ResponseWriter, req *http.Request, err error) {
 	status, level := http.StatusInternalServerError, slog.LevelError
 	switch {
+	case errors.Is(err, awsauth.ErrLoginRequired):
+		slog.Info("AWS profile needs login", "host", req.URL.Host)
+		awsLoginError(w, req)
+		return
 	case errors.Is(err, errDenied):
 		status, level = http.StatusForbidden, slog.LevelInfo
 	case errors.Is(err, errTimeout):
@@ -274,24 +296,24 @@ func (p *Proxy) unlocked(ctx context.Context) error {
 
 // bufferBody reads a body of known length into memory and makes it replayable, while the budget allows;
 // otherwise the body streams. The returned function gives the memory back to the budget.
-func (p *Proxy) bufferBody(req *http.Request) (release func(), err error) {
+func (p *Proxy) bufferBody(req *http.Request) (body []byte, release func(), err error) {
 	release = func() {}
 	contentLength := req.ContentLength
 	if req.Body == nil || req.Body == http.NoBody || contentLength < 0 || contentLength > maxBufferedBody {
-		return release, nil
+		return nil, release, nil
 	}
 	if p.buffered.Add(contentLength) > maxBufferedTotal {
 		p.buffered.Add(-contentLength)
-		return release, nil
+		return nil, release, nil
 	}
 	release = func() { p.buffered.Add(-contentLength) }
-	body := make([]byte, contentLength)
+	body = make([]byte, contentLength)
 	if _, err := io.ReadFull(req.Body, body); err != nil {
-		return release, err
+		return nil, release, err
 	}
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-	return release, nil
+	return body, release, nil
 }
 
 // connListener is the inner server's listener: a channel instead of a port, fed by connect. It never closes.
