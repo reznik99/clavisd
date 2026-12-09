@@ -222,21 +222,29 @@ For a local build, use the full path to `dist/darwin/clavisd` or `dist/linux/cla
 
 ## Dialogs
 
-### Unlock the database on macOS
+### Unlock the database
 
 **Insert your security key.** If it’s already connected, Clavis skips this prompt.
 
-<img src="res/macos-fido2-insert.png" width="400" alt="Clavis asks you to insert your security key and offers Cancel or Use passphrase.">
+| macOS | Linux |
+| :---: | :---: |
+| ![Insert your security key on macOS.](res/macos-fido2-insert.png) | ![Security key insertion on Linux.](res/linux-fido2-insert.png) |
 
 > The **Use passphrase** button appears only if the database has a passphrase slot.
 
 Enter your PIN if prompted, then **touch your security key** to unlock the database.
 
-<img src="res/macos-fido2-touch.png" width="400" alt="Clavis asks you to touch your YubiKey to unlock the database.">
+| macOS | Linux |
+| :---: | :---: |
+| ![Touch your YubiKey on macOS.](res/macos-fido2-touch.png) | ![Security key touch on Linux.](res/linux-fido2-touch.png) |
+
+> The prompt closes automatically when you touch the key.
 
 **Enter your passphrase** and select **OK**.
 
-<img src="res/macos-passphrase.png" width="400" alt="Clavis shows a passphrase field with Cancel and OK buttons.">
+| macOS | Linux |
+| :---: | :---: |
+| ![Passphrase field on macOS.](res/macos-passphrase.png) | ![Passphrase field on Linux.](res/linux-passphrase.png) |
 
 > If a passphrase is your only unlock method, Clavis opens this dialog directly.
 
@@ -244,13 +252,11 @@ Enter your PIN if prompted, then **touch your security key** to unlock the datab
 
 Check the secret, host and request before you approve. You can deny the request, allow it once, or allow that secret until Clavis restarts.
 
-<img src="res/macos-prompt.png" width="400" alt="The macOS dialog offers Deny, Allow once and Allow for this session.">
+| macOS | Linux |
+| :---: | :---: |
+| ![The macOS dialog offers Deny, Allow once and Allow for this session.](res/macos-prompt.png) | [![The Linux dialog shows Allow until restart, Allow once and Deny.](res/linux-prompt-preview.png)](res/linux-prompt.png) |
 
-> **macOS.** A request to use the `anthropic` secret for `POST /api/artifacts/mcp` on `api.anthropic.com`.
-
-<img src="res/linux-prompt.png" width="400" alt="The Linux dialog shows Allow until restart, Allow once and Deny.">
-
-> **Linux.** A request to use the `github-token` secret for `GET /user` on `api.github.com`.
+> Example prompts to approve the use of a secret.
 
 ## Examples
 
