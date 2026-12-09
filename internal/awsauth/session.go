@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -139,6 +140,7 @@ func (s *Session) Renew(ctx context.Context, transport http.RoundTripper) (bool,
 		}
 	}
 	if s.RefreshToken == "" || !s.RegistrationExpiry.After(time.Now()) {
+		slog.Warn("AWS token refresh skipped", "has_refresh_token", s.RefreshToken != "", "registration_expires", s.RegistrationExpiry)
 		return false, ErrLoginRequired
 	}
 	err := s.exchange(ctx, ssooidc.NewFromConfig(s.config(transport)), &ssooidc.CreateTokenInput{GrantType: aws.String("refresh_token"), RefreshToken: &s.RefreshToken})
@@ -147,6 +149,7 @@ func (s *Session) Renew(ctx context.Context, transport http.RoundTripper) (bool,
 		_, invalidClient := errors.AsType[*oidctypes.InvalidClientException](err)
 		_, expired := errors.AsType[*oidctypes.ExpiredTokenException](err)
 		if expired || invalidGrant || invalidClient {
+			slog.Warn("AWS token refresh failed", "error", err)
 			return false, ErrLoginRequired
 		}
 		return false, err

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/reznik99/clavisd/actions/workflows/ci.yml/badge.svg)](https://github.com/reznik99/clavisd/actions/workflows/ci.yml)
 
-An HTTPS proxy that injects credentials. Your secrets never enter the sandbox.
+An HTTPS proxy that injects credentials. Your secrets never reach the caller.
 
 Run coding agents, `gh`, or any script that talks to an API, in a sandbox
 without giving it a single real API key or login. Each tool holds a
@@ -11,19 +11,19 @@ on its way out, asks you, and puts the real secret in the request.
 
 There is nothing in the sandbox to exfiltrate. A supply chain worm like
 Shai-Hulud, which harvested npm, GitHub and cloud credentials from developer
-machines, finds stubs that work only through the proxy and only for the
+machines, finds only stubs: useless anywhere but the proxy, and only for the
 hosts you bound them to.
 
 ## Why
 
 Coding agents run arbitrary commands, read every file and talk to the network.
-Putting them in a VM contains the blast radius, until you hand them your 
-GitHub token, sessions, tokens and API Keys, so they can do their job.
-Now a prompt injection or a bad dependency inside the VM has everything. The
+Putting them in a VM contains the blast radius, until you hand them your
+GitHub token, your cloud sessions and your API keys, so they can do their job.
+Now a prompt injection or a bad dependency inside the sandbox has everything. The
 same goes for any sandboxed shell: the `gh` or `aws` CLI in it needs a token,
 and then the token lives in it.
 
-Clavis separates holding a secret from using it. The VM only ever sees a stub
+Clavis separates holding a secret from using it. The sandbox only ever sees a stub
 like `clavis_stub_anthropic_6ee0905cb81412df`. It is useless anywhere but on
 the proxy, and the proxy only fills it for the hosts you bound it to, after a
 prompt on your screen.
@@ -48,7 +48,7 @@ flowchart LR
 ```
 
 - **Interception.** clavisd is a TLS interception proxy with its own CA. The
-  VM trusts that CA and sets `HTTPS_PROXY`. Every TLS connection is opened,
+  VM or sandbox trusts that CA and sets `HTTPS_PROXY`. Every TLS connection is opened,
   inspected and encrypted again upstream.
 - **Stubs.** A stub is found in any header, inside Basic credentials and in the
   query string. It is replaced only when the request is HTTPS and goes to a
@@ -67,7 +67,7 @@ flowchart LR
   query string: `gh`, `curl`, package registries, webhooks, your own scripts.
 - Claude Code and Codex, through their own login files. Claude Code keeps its
   claude.ai features, Codex keeps its plan.
-- Remote MCP servers with automatic OAuth registration, through Claude Code,
+- Remote MCP servers with dynamic client registration, through Claude Code,
   Codex, or OpenCode. See [Remote MCP login](#remote-mcp-login).
 - AWS CLI with an IAM Identity Center profile. See [AWS CLI (beta)](#aws-cli-beta).
 
@@ -89,7 +89,7 @@ clavisd serve --listen 127.0.0.1:8177          # Default host:port
 
 Importing the same static secret name again replaces its value and allowed hosts. The stub stays the same.
 
-In the VM, trust `clavis-ca.pem` and point the proxy at the host:
+In the sandbox, trust `clavis-ca.pem` and point the proxy at the host:
 
 ```sh
 export HTTPS_PROXY=http://host.containers.internal:8177    # Lima: host.lima.internal
@@ -111,8 +111,12 @@ clavisd login --name openai       # Codex
 ```
 
 Omit `--name` to choose the provider interactively.
-After browser approval, run the printed setup command inside the VM.
+After browser approval, run the printed setup command inside the sandbox.
 It writes the agent's login file with stubs in place of real tokens.
+
+The login uses the same public OAuth client as Claude Code or Codex
+themselves. If a provider changes its flow, the login breaks until Clavis
+catches up.
 
 ### AWS CLI (beta)
 
@@ -123,18 +127,18 @@ The profile must name an `sso_session`, account ID and role.
 clavisd login --name aws --profile dev
 ```
 
-Run the printed setup commands in the VM with a fresh AWS profile. Set
+Run the printed setup commands in the sandbox with a fresh AWS profile. Set
 `HTTPS_PROXY` and point `AWS_CA_BUNDLE` at the CA bundle that includes Clavis.
 Then run `aws sts get-caller-identity --profile dev`.
 
 Clavis stores one encrypted row per profile. It renews role credentials on demand.
-When SSO expires, repeat the host login. The VM keeps the same stub.
+When SSO expires, repeat the host login. The sandbox keeps the same stub.
 
 The beta signs ordinary regional SigV4 requests for STS, ECR, ECS, Lambda,
 CloudWatch Logs, S3 (path style), SSM, Secrets Manager and DynamoDB in the
 profile's region, using standard commercial AWS endpoints. Presigned URLs,
 SigV4a and signed streaming uploads are unsupported. AWS API responses reach
-the VM, including ECR passwords and values requested from Secrets Manager.
+the sandbox, including ECR passwords and values requested from Secrets Manager.
 
 ### Remote MCP login
 
@@ -147,7 +151,7 @@ clavisd login --name notion --url https://mcp.notion.com/mcp
 
 Clavis discovers OAuth settings and registers a public client named Clavis.
 After browser approval, Clavis prints a Claude Code command, Codex TOML, and OpenCode v2 JSON.
-Add the configuration for your client inside the VM.
+Add the configuration for your client inside the sandbox.
 Each configuration contains only the stub.
 The client must trust the Clavis CA and use the Clavis HTTPS proxy.
 No agent needs to log in on the host first.
@@ -176,6 +180,7 @@ Agent and MCP logins use the same browser flow.
 | Login | Callback URL |
 | --- | --- |
 | Anthropic or remote MCP | `http://localhost:8178/callback` |
+| AWS | `http://127.0.0.1:8178/oauth/callback` |
 | OpenAI | `http://localhost:1455/auth/callback` |
 
 The callback server listens only on the loopback interface.
@@ -189,7 +194,7 @@ Agent login also accepts a code or `code#state`.
 For MCP login, paste the complete callback URL to preserve the state and issuer fields.
 Clavis closes the listener and stops the paste prompt when either input completes login.
 
-## Run at login
+## Locking
 
 `serve` starts locked and asks nothing until the first connection arrives. If no enrolled key is connected,
 Clavis prompts for insertion and waits up to 60 seconds. Choose **Use passphrase** if a passphrase slot exists.
@@ -203,6 +208,8 @@ After locking, the next HTTPS CONNECT prompts to unlock.
 Requests on an existing tunnel can receive a locked error until then. “Allow for this session”
 grants survive automatic locking and expire when the daemon restarts.
 
+## Start at login
+
 Before starting either service, set its executable path to your binary's absolute path:
 `ExecStart` on Linux, or the first `ProgramArguments` entry on macOS.
 Run `command -v clavisd` to find an installed binary.
@@ -213,21 +220,47 @@ For a local build, use the full path to `dist/darwin/clavisd` or `dist/linux/cla
 - macOS: copy [contrib/com.clavis.clavisd.plist](contrib/com.clavis.clavisd.plist) to
   `~/Library/LaunchAgents/`, then `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.clavis.clavisd.plist`.
 
+## Dialogs
+
+### Unlock the database on macOS
+
+**Insert your security key.** If it’s already connected, Clavis skips this prompt.
+
+<img src="res/macos-fido2-insert.png" width="400" alt="Clavis asks you to insert your security key and offers Cancel or Use passphrase.">
+
+> The **Use passphrase** button appears only if the database has a passphrase slot.
+
+Enter your PIN if prompted, then **touch your security key** to unlock the database.
+
+<img src="res/macos-fido2-touch.png" width="400" alt="Clavis asks you to touch your YubiKey to unlock the database.">
+
+**Enter your passphrase** and select **OK**.
+
+<img src="res/macos-passphrase.png" width="400" alt="Clavis shows a passphrase field with Cancel and OK buttons.">
+
+> If a passphrase is your only unlock method, Clavis opens this dialog directly.
+
+### Approve a request
+
+Check the secret, host and request before you approve. You can deny the request, allow it once, or allow that secret until Clavis restarts.
+
+<img src="res/macos-prompt.png" width="400" alt="The macOS dialog offers Deny, Allow once and Allow for this session.">
+
+> **macOS.** A request to use the `anthropic` secret for `POST /api/artifacts/mcp` on `api.anthropic.com`.
+
+<img src="res/linux-prompt.png" width="400" alt="The Linux dialog shows Allow until restart, Allow once and Deny.">
+
+> **Linux.** A request to use the `github-token` secret for `GET /user` on `api.github.com`.
+
 ## Examples
 
-A request from the VM with a stub in it:
+A request from the sandbox with a stub in it:
 
 ```sh
 curl -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user
 ```
 
-The host asks before the real token goes out:
-
-![Linux approval dialog asking whether to use the github-token secret for GET /user on api.github.com.](res/linux-prompt.png)
-
-![MacOS approval dialog asking whether to use the anthropic secret for GET /api/artefacts/mcp on api.anthropic.com.](res/macos-prompt.png)
-
-![MacOS passphrase prompt for clavisd vault unlock.](res/macos-passphrase.png)
+The host asks before the real token goes out. See [Dialogs](#dialogs).
 
 Every answer, and every grant reused later, lands in the audit log:
 
@@ -274,7 +307,7 @@ compromised sandbox. It does not protect against a compromised host, and while a
 session grant is active the sandbox can make any request to the bound host.
 
 **At rest.** Secrets are encrypted with AES-256-GCM under a database encryption key (DBEK).
-The DBEK never leaves memory unwrapped. One or more key slots wrap the DBEK.
+The plaintext DBEK exists only in memory; every stored copy is wrapped by a key slot.
 Each slot uses one of these methods:
 
 - a passphrase, through Argon2id.
