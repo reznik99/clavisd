@@ -3,10 +3,11 @@ VERSION := $(shell git describe --tags --always --dirty)
 # One binary per operating system, so a build on one never replaces the binary of the other.
 OSES := darwin linux
 COVERAGE_PROFILE := $(DIST)/coverage.out
-# Everything that decides the bytes of a binary is fixed here, so the same tag builds the same bytes on any
-# machine and a release can be rebuilt and compared: the stock toolchain go.mod names, nothing from the
-# environment or the user's go env file, no cgo, no build paths, no git state.
-GOBUILD := GOTOOLCHAIN=go$(shell go list -m -f '{{.GoVersion}}') GOENV=off GOFLAGS= GOEXPERIMENT= CGO_ENABLED=0 \
+
+# Use the Go version from go.mod, as CI does.
+export GOTOOLCHAIN := go$(shell go list -m -f '{{.GoVersion}}')
+# Reproducible build: nothing from the environment, no cgo, no build paths, no git state.
+GOBUILD := GOENV=off GOFLAGS= GOEXPERIMENT= CGO_ENABLED=0 \
 	go build -trimpath -buildvcs=false -ldflags "-X main.version=$(VERSION)"
 
 .PHONY: all build test lint vulncheck clean release sign
