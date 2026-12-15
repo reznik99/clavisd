@@ -473,9 +473,9 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, keyVaul
 		if len(devices) == 0 {
 			return store.Slot{}, errors.New("no security key plugged in")
 		}
-		names := make([]string, 0, len(devices))
-		for _, d := range devices {
-			names = append(names, d.Name+"  "+d.Description+"  "+d.Path)
+		names := make([]string, len(devices))
+		for i, device := range devices {
+			names[i] = enrollmentLabel(ctx, device, existing)
 		}
 		choice, err := a.choose(ctx, "Which key?", names)
 		if err != nil {

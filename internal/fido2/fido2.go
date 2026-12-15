@@ -36,15 +36,40 @@ const (
 	inputFD = "/dev/fd/3"
 )
 
-// Device describes a connected security key as fido2-token lists it.
-type Device struct {
-	Path        string // what the tools take as the device argument
-	Name        string // the key's own name, "Yubico YubiKey OTP+FIDO+CCID"
-	Description string // vendor and product ids
-}
-
 // ErrNotFound means none of the connected keys answered for the enrolled credential.
 var ErrNotFound = errors.New("no enrolled security key connected")
+
+// Device describes a connected security key as fido2-token lists it.
+type Device struct {
+	Path string // what the tools take as the device argument
+	Name string // the key's own name, "Yubico YubiKey OTP+FIDO+CCID"
+}
+
+// DisplayName adds the device version when fido2-token reports it.
+func (d Device) DisplayName(ctx context.Context) string {
+	lines, _ := run(ctx, "fido2-token", []string{"-I", d.Path}, "", nil)
+	_, version, _ := strings.Cut(strings.Join(lines, "\n"), "major: ")
+	var major, minor, build uint8
+	_, err := fmt.Sscanf(version, "0x%x\nminor: 0x%x\nbuild: 0x%x", &major, &minor, &build)
+	if err == nil && (major != 0 || minor != 0 || build != 0) {
+		return fmt.Sprintf("%s v%d.%d.%d", d.Name, major, minor, build)
+	}
+	return d.Name
+}
+
+// ProbeCredential checks one key without touch or PIN. Only a successful assertion confirms enrollment.
+func (d Device) ProbeCredential(ctx context.Context, credentialID []byte) error {
+	hash, err := crypto.RandomBytes(32)
+	if err != nil {
+		return err
+	}
+	input := strings.Join([]string{b64Encode(hash), rpID, b64Encode(credentialID)}, "\n") + "\n"
+	_, err = run(ctx, "fido2-assert", []string{"-G", "-i", inputFD, "-t", "up=false", d.Path}, input, nil)
+	if err != nil && strings.HasSuffix(err.Error(), "FIDO_ERR_NO_CREDENTIALS") {
+		return ErrNotFound
+	}
+	return err
+}
 
 // Enroll runs authenticatorMakeCredential with the hmac-secret extension on device and returns the
 // credential id. The credential is not resident, so every later assertion must present the id. A key with
@@ -117,19 +142,14 @@ func HMACSecret(ctx context.Context, device string, credentialID, salt, pin []by
 func DeviceWithCredential(ctx context.Context, devices []Device, credentialID []byte) (string, error) {
 	var failure error
 	for _, device := range devices {
-		hash, err := crypto.RandomBytes(32)
-		if err != nil {
-			return "", err
-		}
-		input := strings.Join([]string{b64Encode(hash), rpID, b64Encode(credentialID)}, "\n") + "\n"
-		_, err = run(ctx, "fido2-assert", []string{"-G", "-i", inputFD, "-t", "up=false", device.Path}, input, nil)
+		err := device.ProbeCredential(ctx, credentialID)
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		switch {
 		case err == nil || strings.HasSuffix(err.Error(), "FIDO_ERR_PIN_REQUIRED"):
 			return device.Path, nil
-		case strings.HasSuffix(err.Error(), "FIDO_ERR_NO_CREDENTIALS"):
+		case errors.Is(err, ErrNotFound):
 			continue
 		default:
 			failure = fmt.Errorf("probe security key %s: %w", device.Path, err)
@@ -154,9 +174,9 @@ func ListDevices(ctx context.Context) ([]Device, error) {
 		}
 		// "<path>: vendor=0x1050, product=0x0407 (Yubico YubiKey OTP+FIDO+CCID)"
 		path, rest, _ := strings.Cut(line, ": ")
-		d := Device{Path: path, Name: rest, Description: rest}
+		d := Device{Path: path, Name: "Security key"}
 		if i := strings.LastIndex(rest, " ("); i >= 0 && strings.HasSuffix(rest, ")") {
-			d.Name, d.Description = rest[i+2:len(rest)-1], rest[:i]
+			d.Name = rest[i+2 : len(rest)-1]
 		}
 		devices = append(devices, d)
 	}

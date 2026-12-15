@@ -52,8 +52,7 @@ case "$all" in *" -h "*) printf '%s' "$salt$cred" | openssl dgst -sha256 -binary
 func TestEnrollReturnsTheCredentialID(t *testing.T) {
 	fakeTools(t, "/dev/hidraw9", "/dev/nopin10")
 	devices, err := ListDevices(t.Context())
-	if err != nil || len(devices) != 2 || devices[1].Path != "/dev/nopin10" || devices[0].Name != "Yubico YubiKey" ||
-		devices[0].Description != "vendor=0x1050, product=0x0407" {
+	if err != nil || len(devices) != 2 || devices[1].Path != "/dev/nopin10" || devices[0].Name != "Yubico YubiKey" {
 		t.Fatalf("Devices = %+v, %v", devices, err)
 	}
 	for i, device := range devices {

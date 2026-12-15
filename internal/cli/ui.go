@@ -2,10 +2,10 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -13,6 +13,7 @@ import (
 	"charm.land/huh/v2"
 	"golang.org/x/term"
 
+	"github.com/reznik99/clavisd/internal/fido2"
 	"github.com/reznik99/clavisd/internal/store"
 )
 
@@ -51,6 +52,27 @@ func (a App) choose(ctx context.Context, label string, options []string) (int, e
 	}
 	a.say("%s: %s", label, options[choice])
 	return choice, nil
+}
+
+func enrollmentLabel(ctx context.Context, device fido2.Device, slots []store.Slot) string {
+	name := device.DisplayName(ctx)
+	status := ""
+	for _, slot := range slots {
+		if slot.Backend != store.BackendFIDO2 {
+			continue
+		}
+		switch err := device.ProbeCredential(ctx, slot.Credential); {
+		case err == nil:
+			label := fmt.Sprintf("%s (enrolled, slot %d)", name, slot.ID)
+			if slot.Label != "" && slot.Label != device.Name {
+				label += " · " + slot.Label
+			}
+			return huh.ThemeBase(false).Focused.Option.Faint(true).Render(label)
+		case !errors.Is(err, fido2.ErrNotFound):
+			status = " (enrollment unknown)"
+		}
+	}
+	return name + status
 }
 
 // printEntries prints audit entries as a table.
@@ -100,15 +122,17 @@ func readLine(ctx context.Context, label string, isHidden bool) ([]byte, error) 
 }
 
 func selectOption(ctx context.Context, label string, options []string) (int, error) {
-	var choice string
-	input := huh.NewSelect[string]().
-		Title(label).
-		Options(huh.NewOptions(options...)...).
-		Value(&choice)
-	if err := runPrompt(ctx, input); err != nil {
-		return 0, err
+	items := make([]huh.Option[int], len(options))
+	for i, option := range options {
+		items[i] = huh.NewOption(option, i)
 	}
-	return slices.Index(options, choice), nil
+	var choice int
+	input := huh.NewSelect[int]().
+		Title(label).
+		Options(items...).
+		Value(&choice)
+	err := runPrompt(ctx, input)
+	return choice, err
 }
 
 // Huh reads from the terminal when stdin is a pipe, leaving a piped secret untouched.

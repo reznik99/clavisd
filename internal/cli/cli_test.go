@@ -760,7 +760,8 @@ func fakeFIDO2(t *testing.T, key string) {
 	write("fido2-cred", "#!/bin/sh\neval \"device=\\${$#}\"\n"+fromFile+"read h <&3; read r <&3; read u <&3; read i <&3\n"+
 		"case \"$device\" in *nopin*) ;; *) read pin; [ -n \"$pin\" ] || { echo 'PIN required' >&2; exit 1; } ;; esac\n"+
 		"echo $h; echo $r; echo packed; echo YXV0aA==; echo Y3JlZC0x; echo cHVi; echo c2ln\n")
-	write("fido2-assert", "#!/bin/sh\nall=\"$*\"\n"+fromFile+"read h <&3; read r <&3; read c <&3; read s <&3\n"+
+	write("fido2-assert", "#!/bin/sh\nall=\"$*\"\n"+
+		"case \"$all\" in *up=false*/dev/hidraw9) if [ -n \"$CLAVIS_TEST_PROBE_ERROR\" ]; then echo \"$CLAVIS_TEST_PROBE_ERROR\" >&2; exit 1; fi;; esac\n"+fromFile+"read h <&3; read r <&3; read c <&3; read s <&3\n"+
 		"[ \"$c\" = Y3JlZC0x ] || { echo 'FIDO_ERR_NO_CREDENTIALS' >&2; exit 1; }\n"+
 		"case \"$all\" in *pin=true*) read pin; [ -n \"$pin\" ] || { echo 'PIN required' >&2; exit 1; } ;; esac\n"+
 		"echo $h; echo $r; echo YXV0aA==; echo c2ln\n"+

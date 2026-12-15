@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/huh/v2"
+
 	"github.com/reznik99/clavisd/internal/store"
 )
 
@@ -60,7 +62,7 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 	if !strings.Contains(diagnostics.String(), "What wraps the DBEK?: a FIDO2 security key\n") || !strings.Contains(diagnostics.String(), "Which key?: Nitrokey 3") {
 		t.Fatalf("completed selections disappeared: %s", diagnostics.String())
 	}
-	if len(q.labels) != 3 || !strings.Contains(q.labels[0], "a passphrase") || !strings.Contains(q.labels[1], "Nitrokey 3  vendor=0x20a0, product=0x42b2  /dev/nopin10") ||
+	if len(q.labels) != 3 || !strings.Contains(q.labels[0], "a passphrase") || !strings.Contains(q.labels[1], "Nitrokey 3 v5.10.1") ||
 		!strings.Contains(q.labels[2], "Name for this key") {
 		t.Fatalf("menus shown: %q", q.labels)
 	}
@@ -77,6 +79,25 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 	slots, err := st.Slots(ctx)
 	if err != nil || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || slots[0].Label != "Nitrokey 3" || slots[0].PIN {
 		t.Fatalf("slots = %+v, %v", slots, err)
+	}
+
+	// The second key holds the slot. The first key can reject the credential or require a PIN to check it.
+	for _, probe := range []struct{ response, suffix string }{
+		{"FIDO_ERR_NO_CREDENTIALS", ""},
+		{"FIDO_ERR_PIN_REQUIRED", " (enrollment unknown)"},
+	} {
+		t.Setenv("CLAVIS_TEST_PROBE_ERROR", probe.response)
+		stop := errors.New("stop at enrollment picker")
+		app.Select = func(_ context.Context, _ string, options []string) (int, error) {
+			if len(options) != 2 || options[0] != "test key v5.10.1"+probe.suffix ||
+				options[1] != huh.ThemeBase(false).Focused.Option.Faint(true).Render("Nitrokey 3 v5.10.1 (enrolled, slot 1)") {
+				t.Fatalf("enrollment picker: %q", options)
+			}
+			return 0, stop
+		}
+		if err := app.Enroll(ctx, "fido2", false); !errors.Is(err, stop) {
+			t.Fatalf("enroll: %v", err)
+		}
 	}
 
 	// import with nothing on the command line asks for name and hosts.
@@ -108,7 +129,7 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 func twoKeys(t *testing.T) {
 	t.Helper()
 	dir, _, _ := strings.Cut(os.Getenv("PATH"), string(os.PathListSeparator))
-	script := "#!/bin/sh\ncase \"$1\" in -I) case \"$2\" in *nopin*) echo 'options: rk, up, noclientPin';; *) echo 'options: rk, up, clientPin';; esac; exit 0;; esac\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\necho '/dev/nopin10: vendor=0x20a0, product=0x42b2 (Nitrokey 3)'\n"
+	script := "#!/bin/sh\ncase \"$1\" in -I) printf 'major: 0x05\\nminor: 0x0a\\nbuild: 0x01\\n'; case \"$2\" in *nopin*) echo 'options: rk, up, noclientPin';; *) echo 'options: rk, up, clientPin';; esac; exit 0;; esac\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\necho '/dev/nopin10: vendor=0x20a0, product=0x42b2 (Nitrokey 3)'\n"
 	if err := os.WriteFile(filepath.Join(dir, "fido2-token"), []byte(script), 0o700); err != nil { //nolint:gosec // test tool
 		t.Fatal(err)
 	}
