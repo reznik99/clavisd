@@ -15,7 +15,7 @@ import (
 )
 
 // Providers lists built-in agent logins; MCP logins use discovery.
-var Providers = map[string]Provider{"anthropic": Anthropic, "openai": OpenAI}
+var Providers = map[string]Provider{"anthropic": Anthropic, "github": GitHub, "openai": OpenAI}
 
 // Provider describes how Clavis logs in on an agent's behalf.
 type Provider struct {
@@ -32,6 +32,24 @@ func (p Provider) ExchangeCode(ctx context.Context, client *http.Client, code, s
 	token, err := p.Config.Exchange(ctx, code, oauth2.VerifierOption(verifier), oauth2.SetAuthURLParam("state", state))
 	if err != nil {
 		return Login{}, fmt.Errorf("exchange code: %w", tokenError(err))
+	}
+	return loginFromToken(token)
+}
+
+// DeviceLogin obtains credentials with a code that the user types into the provider's page. show receives the code.
+func (p Provider) DeviceLogin(ctx context.Context, client *http.Client, show func(code, page string)) (Login, error) {
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, tokenHTTPClient(client))
+	device, err := p.Config.DeviceAuth(ctx)
+	if err != nil {
+		return Login{}, fmt.Errorf("start device login: %w", tokenError(err))
+	}
+	show(device.UserCode, device.VerificationURI)
+	token, err := p.Config.DeviceAccessToken(ctx, device)
+	if err != nil {
+		return Login{}, fmt.Errorf("wait for approval: %w", tokenError(err))
+	}
+	if token.Expiry.IsZero() && token.RefreshToken == "" {
+		return Login{AccessToken: token.AccessToken}, nil // GitHub's default token never expires
 	}
 	return loginFromToken(token)
 }

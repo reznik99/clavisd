@@ -411,6 +411,9 @@ func testMCPLogin(t *testing.T, input string) {
 
 func TestAgentLoginCallbackAndPaste(t *testing.T) {
 	for name, configured := range oauth.Providers {
+		if configured.Config.Endpoint.DeviceAuthURL != "" {
+			continue // a device login has no callback and no paste
+		}
 		for _, mode := range []string{"callback", "url", "code", "code-state"} {
 			t.Run(name+"/"+mode, func(t *testing.T) {
 				var out, diagnostics bytes.Buffer
@@ -1220,4 +1223,63 @@ func visitCallback(t *testing.T, method, address, host string) (int, string) {
 		t.Fatal("callback responses must not be cached or leak their URL as a referrer")
 	}
 	return resp.StatusCode, string(page)
+}
+
+func TestLoginWithADeviceCodeShowsTheCodeAndStoresTheLogin(t *testing.T) {
+	ctx := t.Context()
+	var out, diagnostics bytes.Buffer
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer := `{"device_code":"device","user_code":"ABCD-1234","verification_uri":"https://acme.test/device","interval":1}`
+		if r.URL.Path == "/token" {
+			answer = `{"access_token":"real-access","refresh_token":"real-refresh","expires_in":3600}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(answer)); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(provider.Close)
+	acme := oauth.Provider{
+		Config: &oauth2.Config{Endpoint: oauth2.Endpoint{
+			DeviceAuthURL: provider.URL + "/device",
+			TokenURL:      provider.URL + "/token",
+			AuthStyle:     oauth2.AuthStyleInParams,
+		}},
+		Hosts: []string{"api.acme.test"},
+		Setup: func(_ context.Context, _ *http.Client, stub string, _ oauth.Login) (string, error) {
+			return "export ACME_TOKEN=" + stub, nil
+		},
+	}
+	app := App{
+		Err:       &diagnostics,
+		DBPath:    filepath.Join(t.TempDir(), "clavis.db"),
+		Providers: map[string]oauth.Provider{"acme": acme},
+		Out:       &out,
+		ReadLine: func(context.Context, string, bool) ([]byte, error) {
+			return []byte("correct horse"), nil
+		},
+	}
+	if err := app.Init(ctx, "passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(app.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	app.Store = st
+
+	if err := app.Login(ctx, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(diagnostics.String(), "ABCD-1234") || !strings.Contains(diagnostics.String(), "https://acme.test/device") {
+		t.Fatalf("shown %q", diagnostics.String())
+	}
+	if !strings.Contains(out.String(), "export ACME_TOKEN=clavis_stub_acme_") || strings.Contains(out.String(), "real-") {
+		t.Fatalf("printed %q", out.String())
+	}
 }

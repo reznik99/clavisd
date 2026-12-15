@@ -254,16 +254,23 @@ func (a App) Login(ctx context.Context, name string) error {
 	if err := a.unlock(ctx); err != nil {
 		return fmt.Errorf("unlock database: %w", err)
 	}
-	state := oauth2.GenerateVerifier() // 32 random bytes in unpadded base64url, as Claude Code uses for state.
-	verifier := oauth2.GenerateVerifier()
-	loginURL := provider.Config.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
-	callback, err := a.readLoginCallback(ctx, loginURL, provider.Config.RedirectURL)
-	if err != nil {
-		return err
-	}
-
 	client := &http.Client{Timeout: 30 * time.Second}
-	login, err := provider.ExchangeCode(ctx, client, callback.Get("code"), state, verifier)
+	var login oauth.Login
+	var err error
+	if provider.Config.Endpoint.DeviceAuthURL != "" {
+		login, err = provider.DeviceLogin(ctx, client, func(code, page string) {
+			a.say("Open this page and enter the code %s:\n\n%s\n\nWaiting for approval...", code, page)
+		})
+	} else {
+		state := oauth2.GenerateVerifier() // 32 random bytes in unpadded base64url, as Claude Code uses for state.
+		verifier := oauth2.GenerateVerifier()
+		loginURL := provider.Config.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
+		var callback url.Values
+		if callback, err = a.readLoginCallback(ctx, loginURL, provider.Config.RedirectURL); err != nil {
+			return err
+		}
+		login, err = provider.ExchangeCode(ctx, client, callback.Get("code"), state, verifier)
+	}
 	if err != nil {
 		return fmt.Errorf("log in: %w", err)
 	}

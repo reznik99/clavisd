@@ -25,6 +25,7 @@ import (
 
 func TestExpiredLoginIsRefreshedOnce(t *testing.T) {
 	for name, agent := range oauth.Providers {
+		name += "-login" // the fixture holds a static secret named github
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, prompt.AllowSession)
 			ctx := t.Context()

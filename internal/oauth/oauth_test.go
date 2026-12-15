@@ -173,3 +173,34 @@ func TestOnlyAJWTKeepsReadableParts(t *testing.T) {
 		t.Errorf("a JWT became %q, want %q", stubbed.IDToken, want)
 	}
 }
+
+func TestDeviceLoginWaitsForApprovalAndAcceptsATokenWithoutExpiry(t *testing.T) {
+	// GitHub answers "not approved yet" with status 200 and a form. Its default token has no expiry.
+	answers := []string{"error=authorization_pending", "access_token=real-access&token_type=bearer&scope=repo"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer := `{"device_code":"device","user_code":"ABCD-1234","verification_uri":"https://provider.test/device","interval":1}`
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/token" {
+			w.Header().Set("Content-Type", "application/x-www-form-urlencoded")
+			answer, answers = answers[0], answers[1:]
+		}
+		if _, err := w.Write([]byte(answer)); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	provider := Provider{Config: &oauth2.Config{Endpoint: oauth2.Endpoint{
+		DeviceAuthURL: server.URL + "/device",
+		TokenURL:      server.URL + "/token",
+		AuthStyle:     oauth2.AuthStyleInParams,
+	}}}
+	var shown string
+	login, err := provider.DeviceLogin(t.Context(), server.Client(), func(code, page string) { shown = code + " " + page })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shown != "ABCD-1234 https://provider.test/device" || login.AccessToken != "real-access" || !login.ExpiresAt.IsZero() {
+		t.Fatalf("shown %q, login = %+v", shown, login)
+	}
+}

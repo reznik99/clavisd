@@ -99,6 +99,19 @@ export GH_TOKEN=clavis_stub_github_…           # the stub that import printed
 Run `claude`, `codex` or `gh` as usual. The first request brings up a dialog on
 the host.
 
+## Secret types
+
+`clavisd secret list` shows the type of each secret.
+
+| Type | Command | What Clavis keeps | Worked with |
+| --- | --- | --- | --- |
+| `static` | `clavisd secret import` | A value that you paste. It stays the same until you import it again. | GitHub tokens for `gh` and `git` over HTTPS, Buf, OpenRouter |
+| `oauth` | `clavisd login --name anthropic`, `openai` or `github` | A login that Clavis makes in the browser and renews on the host. | Claude Code, Codex, `gh` and `git` over HTTPS |
+| `oauth` | `clavisd login --name NAME --url URL` | The same, for a remote MCP server. | Linear and Notion in Claude Code, Codex and OpenCode |
+| `aws` | `clavisd login --name aws --profile PROFILE` | An IAM Identity Center session. Clavis signs each request. | AWS CLI |
+
+One name holds one type. Delete a secret before you add its name again with another type.
+
 ## OAuth login
 
 ### Agent login
